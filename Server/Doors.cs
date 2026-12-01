@@ -17,9 +17,9 @@ namespace Server;
 /// unlocked (or with no key configured at all, just a flat "no entry") it either falls through to the normal
 /// open/close toggle or, combined with ForceOpen, is simply walkable from then on.
 ///
-/// Runtime unlock state is process-wide, same lifetime as a toggled door's object-id mutation in
-/// <see cref="MapData"/> (resets on <c>@reload</c> / restart) — keyed by the tile the player interacts with
-/// (matches <c>Session.HandleOpen</c>'s faced tile fx,fy).
+/// Runtime unlock state is process-wide, keyed by the tile the player interacts with (matches
+/// <c>Session.HandleOpen</c>'s faced tile fx,fy). It is written through to <c>map_unlocks</c> as it changes and
+/// read back once, at startup (<see cref="LoadUnlocks"/>); <c>@reload</c> neither re-reads nor clears it.
 /// </summary>
 public static class Doors
 {
@@ -121,8 +121,10 @@ public static class Doors
         MapStore.SetUnlocked(map, x, y, false);
     }
 
-    /// <summary>Load the persisted unlock set. Called at startup and on <c>@reload</c>; replaces whatever is
-    /// in memory, so a row deleted straight out of the DB takes effect on reload.</summary>
+    /// <summary>Load the persisted unlock set, replacing whatever is in memory. Called once, at startup, inside
+    /// <see cref="StartupReads.Run{T}"/>, where a failed read stops the game (<see cref="MapStore.Unlocks"/>).
+    /// <c>@reload</c> does not call it, so a row changed straight in the database takes effect at the next
+    /// restart.</summary>
     public static void LoadUnlocks()
     {
         var rows = MapStore.Unlocks();

@@ -83,7 +83,6 @@ Log.Info($"=== Project1998 (C#) starting; ports={string.Join(",", ports)}; " +
 Content.Load();   // maps + mobs registries (external gitignored data; powers @warp/@maps/@mobs/@summon)
 StaffAccounts.Load();   // who may run the '@' tooling, and at which tier (state/{gm,tester}_accounts.txt); empty = nobody
 Session.WarmCommandTable();   // build the '@' name index here, so a duplicate name kills startup and not a player's session
-Doors.LoadUnlocks(); // locked doors players have already opened (map_unlocks) — must outlive a restart
 
 // An empty content registry is a MISCONFIGURED DEPLOY, not a valid world: nothing throws, the server
 // listens and accepts logins, and every player lands in a mapless void. Fail loudly instead of leaving it
@@ -104,5 +103,17 @@ if (Content.Maps.Count == 0)
         Log.Warn($"{total - found} map(s) have NO .map file — collision and spawn placement are degraded on them. " +
                  "Copy the client's Maps directory into game-data/maps, or set P1998_MAPS to it.");
 }
-Boards.MigrateFromJsonIfNeeded();   // one-time import of any legacy state/boards.json into the shared DB
-await new TkListener(ports).RunAsync();
+
+// The saved state the world starts from, read before anything listens: the database (initialization and schema),
+// the door unlocks players have opened (map_unlocks — must outlive a restart), the one-time import of any legacy
+// state/boards.json, then the listener and its world, whose maps load with their saved cells (map_cells). If any of
+// those reads fails, StartupReads.Run logs one Error line naming it and returns null, and the game stops here with a
+// non-zero exit instead of serving a world without that state; coming back is the host service's job.
+var listener = StartupReads.Run(ports);
+if (listener is null)
+{
+    Log.Shutdown();
+    Environment.ExitCode = StartupReads.ExitCode;
+    return;
+}
+await listener.RunAsync();

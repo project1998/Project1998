@@ -150,12 +150,18 @@ public static class Boards
     }
 
     // One-time import of a legacy state/boards.json (if present) into the DB. Idempotent: skips when the
-    // board_posts table already has rows. Called once at game-server startup.
+    // board_posts table already has rows. Called once at game-server startup, inside StartupReads.Run.
+    //
+    // A database failure here stops the game (StartupReadException, caught and logged by StartupReads.Run)
+    // rather than being logged and left behind. Leaving it was not safe: the import only runs while board_posts
+    // is empty, so one post written during a run that skipped it would make every later start skip it too,
+    // and the legacy posts would never be imported. An unreadable boards.json is a file problem, not a
+    // database read, and keeps its old handling: logged, nothing imported, the game goes on.
     public static void MigrateFromJsonIfNeeded()
     {
         try
         {
-            using var cn = Db.Open();
+            using var cn = StartupReads.Open();
             using (var count = cn.CreateCommand())
             {
                 count.CommandText = "SELECT COUNT(*) FROM board_posts;";
@@ -194,6 +200,10 @@ public static class Boards
             tx.Commit();
             Log.Info($"[db] migrated {posts.Count} board post(s) from {path} into {Db.Path} (JSON kept as backup)");
         }
-        catch (Exception e) { Log.Error("board migration from boards.json failed — the transaction rolled back, the DB is unchanged", e); }
+        catch (Exception e)
+        {
+            if (StartupReads.Active) throw new StartupReadException("the legacy boards import (state/boards.json into board_posts)", e);
+            Log.Error("board migration from boards.json failed — the transaction rolled back, the DB is unchanged", e);
+        }
     }
 }

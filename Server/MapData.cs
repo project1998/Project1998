@@ -544,6 +544,8 @@ public sealed class MapData
         md.SealBaseline();
 
         // ---- RUNTIME layer: world state players created, restored from SQLite -------------------------
+        // A failed read throws out of here while the game is starting (StartupReads), so the map is never
+        // cached and the game stops; after startup it is logged and the map loads without them (MapStore.Cells).
         int restored = 0;
         foreach (var c in MapStore.Cells(id)) { md.SetCell(c.X, c.Y, c.Tile, c.Pass, c.Obj); restored++; }
 
