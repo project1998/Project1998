@@ -1,3 +1,4 @@
+using System.Reflection;
 using Server;
 using Shared;
 using Tests.Support;
@@ -152,6 +153,91 @@ public class DoorSavingReloadTests : IClassFixture<SessionFixture>
             Assert.Same(reloaded, DoorSavingTests.Live(Map));
             Assert.Equal(340, reloaded!.Obj(15, 6));
             Assert.Empty(DoorSavingTests.Rows(db, Map));
+        });
+    }
+
+    /// <summary>The reload race, the read: a cache-miss load reads its saved doors only once it holds the map's
+    /// door gate. Here the gate is held by the test while the load starts, and a save from the instance a
+    /// session held before <c>@reload</c> (nothing is cached, so it saves that instance's 360) lands before the
+    /// gate is let go; the load must then read that row and show 360. Falsified by moving
+    /// <c>md?.RestoreDoors()</c> out of the <c>lock (MapStore.DoorGate(id))</c> block in <c>MapData.For</c>: red,
+    /// the load read before the save and the reloaded map shows 340 over a 360 row.</summary>
+    [Fact]
+    public void ALoadReadsItsSavedDoorsOnlyInsideTheDoorGate()
+    {
+        using var db = new IsolatedDatabase();
+        Run(db, () =>
+        {
+            var old = DoorSavingTests.Live(Map);
+            Assert.Equal(340, old.Obj(15, 6));
+            old.SetObj(15, 6, 360);            // swung on the instance a session holds; not saved yet
+            MapData.ForgetForTest(Map);        // @reload drops the cache
+            MapData? reloaded = null;
+            var t3 = new Thread(() => reloaded = DoorSavingTests.Live(Map)) { IsBackground = true };
+            lock (MapStore.DoorGate(Map))
+            {
+                t3.Start();
+                Assert.True(SpinWait.SpinUntil(() => Waiting(t3), TimeSpan.FromSeconds(20)), "the load never blocked");
+                Thread.Sleep(500);             // a load blocked on anything shorter than the gate has moved on
+                Assert.True(Waiting(t3), "the load did not wait on the door gate");
+                MapStore.SaveDoorRun(old, 15, 6, 1);
+            }
+            Assert.True(t3.Join(TimeSpan.FromSeconds(30)));
+
+            Assert.Equal(360, Assert.Single(DoorSavingTests.Rows(db, Map)).Obj);
+            Assert.Same(reloaded, DoorSavingTests.Live(Map));
+            Assert.Equal(360, reloaded!.Obj(15, 6));
+        });
+
+        static bool Waiting(Thread t) => (t.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0;
+    }
+
+    /// <summary>With no object flags loaded (what <c>ObjectFlags.Load</c> leaves when <c>SObj.tbl</c> is missing or
+    /// does not parse), a shared-table door cannot be told open from shut, so its saved row is left alone: a
+    /// load does not apply it and does not delete it, a swing over it neither rewrites nor deletes it, one
+    /// line is logged, and once the flags are back the next load restores it. A per-tile run (City Limits)
+    /// needs no flags and is restored all along. The row carries a tile no write would put there, so a
+    /// rewrite shows. Falsified by judging an unknown swing as "not open" (dropping the
+    /// <c>ObjectFlags.Count == 0</c> line from <c>Doors.OpenDoorState</c>): red, the swing deletes the row.</summary>
+    [Fact]
+    public void WithNoObjectFlagsASavedDoorIsLeftAloneAndComesBackOnceTheyAreThere()
+    {
+        var flags = typeof(ObjectFlags).GetField("_flags", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var db = new IsolatedDatabase();
+        using var sink = LogLineSink.Acquire();
+        Run(db, () =>
+        {
+            int mark = MapData.LoadFreshForTest(Map)!.Tile(15, 6) == 7 ? 8 : 7;
+            DoorSavingTests.Insert(db, Map, 15, 6, tile: mark, pass: 0, obj: 360);
+            for (int i = 0; i < 4; i++)
+                DoorSavingTests.Insert(db, DoorSavingTests.CityLimits, 17 + i, 18, tile: 0, pass: 0, obj: 15 + i);
+            try
+            {
+                flags.SetValue(null, Array.Empty<byte>());
+                Assert.Equal(0, ObjectFlags.Count);
+                Doors.ResetFlagsUnknownLogForTest();
+
+                var md = DoorSavingTests.Live(Map);                       // a cache-miss load
+                Assert.Equal(340, md.Obj(15, 6));                         // not applied...
+                Assert.Equal((15, 6, mark, 0, 360), Assert.Single(DoorSavingTests.Rows(db, Map)));   // ...not deleted
+                Assert.Equal(new ushort[] { 15, 16, 17, 18 },
+                             DoorSavingTests.Objs(MapData.LoadFreshForTest(DoorSavingTests.CityLimits)!, 17, 18, 4));
+
+                var a = Stand(db, "NoFlagsA", 15, 7, dir: 0);
+                DoorSavingTests.Open(a);
+                Assert.Equal(360, md.Obj(15, 6));                         // the swing itself needs no flags
+                Assert.Equal((15, 6, mark, 0, 360), Assert.Single(DoorSavingTests.Rows(db, Map)));   // row untouched
+                Assert.True(sink.Has("no object flags loaded"));
+            }
+            finally
+            {
+                ObjectFlags.Invalidate();                                 // the real table, read from the file again
+            }
+            Assert.NotEqual(0, ObjectFlags.Count);
+
+            MapData.ForgetForTest(Map);
+            Assert.Equal(360, DoorSavingTests.Live(Map).Obj(15, 6));
+            Assert.Equal(4, DoorSavingTests.Rows(db, DoorSavingTests.CityLimits).Count);
         });
     }
 

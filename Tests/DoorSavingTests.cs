@@ -151,7 +151,7 @@ public class DoorSavingTests
     /// <summary>A 3-wide door is saved whole and comes back whole. Its side leaves (96/108, 98/110) are 0x0F
     /// shut AND open, so a per-cell flag test cannot tell either side apart; the run's sum of wall sides can
     /// (12 shut, 8 open). Falsified by comparing each cell's own flags instead of the run's
-    /// (<c>Doors.IsOpenDoorState</c> summing the one cell at x): red, only (5,9) is saved and a fresh load
+    /// (<c>Doors.OpenDoorState</c> summing the one cell at x): red, only (5,9) is saved and a fresh load
     /// comes back 96,109,98 — a half-open door.</summary>
     [Fact]
     public void AWideDoorIsSavedWholeAndComesBackWhole()
@@ -171,14 +171,15 @@ public class DoorSavingTests
     }
 
     /// <summary>Restore applies a row's OBJECT only, and only while it is still an open state of a door at that
-    /// cell over today's base; any other row is deleted with a log line and the base wins. Rows written straight
+    /// cell over today's base; any other row is skipped with a log line, the base wins, and the row is LEFT (the
+    /// load path writes nothing) until a door write over that cell replaces or deletes it. Rows written straight
     /// into the database: (16,6) obj 361 is 341's open leaf, carrying a junk tile and pass; (15,6) obj 361 is
     /// not what 340 opens to; (2,2) is not a door; and Arctic Village (44,16) obj 366 now equals its base,
     /// which <c>MapCells.csv</c> authors open, the "later map fix wins" case. Falsified by applying every row
-    /// as master did (<c>SetCell</c> with the row's tile, pass and obj): red on the tile, on (15,6), and on the
-    /// rows left behind.</summary>
+    /// as master did (<c>SetCell</c> with the row's tile, pass and obj): red on the tile and on (15,6); and by
+    /// deleting skipped rows at load (as the first round's <c>DropCell</c> did): red, rows gone.</summary>
     [Fact]
-    public void ARowThatIsNoLongerAnOpenDoorStateIsDroppedAndTheBaseWins()
+    public void ARowThatIsNoLongerAnOpenDoorStateIsSkippedLeftAndTheBaseWins()
     {
         const ushort Arctic = 3811;
         MapData? plain = null;   // the map with no saved rows at all: its base
@@ -200,20 +201,30 @@ public class DoorSavingTests
             Assert.Equal(361, md.Obj(16, 6));                    // restored: 341's open leaf...
             Assert.Equal(plain.Tile(16, 6), md.Tile(16, 6));     // ...its object only
             Assert.Equal(plain.Pass(16, 6), md.Pass(16, 6));
-            Assert.Equal(340, md.Obj(15, 6));                    // dropped: the base wins
+            Assert.Equal(340, md.Obj(15, 6));                    // skipped: the base wins
             Assert.Equal(plain.Obj(2, 2), md.Obj(2, 2));
-            var row = Assert.Single(Rows(db, ShutDoorMap));
-            Assert.Equal((16, 6), (row.X, row.Y));
+            Assert.Equal(new[] { (2, 2), (15, 6), (16, 6) }, Rows(db, ShutDoorMap).Select(r => (r.X, r.Y)).ToArray());
 
             var arctic = MapData.LoadFreshForTest(Arctic)!;
             Assert.Equal(366, arctic.Obj(44, 16));
-            Assert.Empty(Rows(db, Arctic));
+            Assert.Single(Rows(db, Arctic));                     // left too
+
+            // A door write covering a stale cell clears it: (2,2) and (15,6) both read as "no row" now.
+            MapData.ForgetForTest(ShutDoorMap);
+            try
+            {
+                MapStore.SaveDoorRun(md, 2, 2, 1);
+                MapStore.SaveDoorRun(md, 15, 6, 1);
+            }
+            finally { MapData.ForgetForTest(ShutDoorMap); }
+            var left = Assert.Single(Rows(db, ShutDoorMap));
+            Assert.Equal((16, 6), (left.X, left.Y));
         });
 
-        Assert.True(sink.Has("map 3960: dropped saved door cell (15,6) obj 361"));
-        Assert.True(sink.Has("map 3960: dropped saved door cell (2,2) obj 360"));
-        Assert.True(sink.Has("map 3811: dropped saved door cell (44,16) obj 366"));
-        Assert.False(sink.Has("map 3960: dropped saved door cell (16,6)"));
+        Assert.True(sink.Has("map 3960: skipped saved door cell (15,6) obj 361"));
+        Assert.True(sink.Has("map 3960: skipped saved door cell (2,2) obj 360"));
+        Assert.True(sink.Has("map 3811: skipped saved door cell (44,16) obj 366"));
+        Assert.False(sink.Has("map 3960: skipped saved door cell (16,6)"));
     }
 
     /// <summary>Acceptance 2: two sessions swing one door at once, and the row ends matching the map in either

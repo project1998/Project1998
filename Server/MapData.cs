@@ -29,7 +29,7 @@ namespace Server;
 /// <para>Two diffs fall out, each with exactly one consumer. <see cref="PatchRuns"/> is live-vs-FILE — the
 /// cells where a cached client's own picture disagrees with ours, replayed as 0x06 patches on map entry.
 /// <see cref="RuntimeCells"/> is live-vs-BASE — world state a player created. Of that, only a door a player
-/// swung OPEN is saved (<see cref="MapStore.SaveDoorRun"/>, <see cref="Doors.IsOpenDoorState"/>) and restored
+/// swung OPEN is saved (<see cref="MapStore.SaveDoorRun"/>, <see cref="Doors.OpenDoorState"/>) and restored
 /// at load (<see cref="RestoreDoors"/>). Saving against the base rather than the file is what keeps
 /// <c>MapCells.csv</c> authoritative: bake authored corrections into the DB and editing the CSV would silently
 /// stop working.</para>
@@ -79,28 +79,39 @@ public sealed class MapData
     public bool IsRuntimeChanged(int x, int y) { lock (_gate) return _vsBase.ContainsKey(y * Xs + x); }
 
     /// <summary>The object this cell holds in the BASE layer (file plus the authored overrides), whatever
-    /// runtime has done to it since. What <see cref="Doors.IsOpenDoorState"/> measures a door against.</summary>
+    /// runtime has done to it since. What <see cref="Doors.OpenDoorState"/> measures a door against.</summary>
     internal ushort BaseObj(int x, int y)
     {
         int i = y * Xs + x;
         lock (_gate) return _vsBase.TryGetValue(i, out var b) ? b.Obj : _obj[i];
     }
 
-    /// <summary>This cell as a <c>map_cells</c> row should hold it, or null for no row: the live cell when its
-    /// object is a door swung OPEN off its base (<see cref="Doors.IsOpenDoorState"/>), and nothing otherwise —
-    /// a shut door, a door that starts open, or a cell that is not a door. Out of range is null.</summary>
-    internal Cell? SavedDoorCell(int x, int y)
+    /// <summary>This cell as a <c>map_cells</c> row should hold it, in <paramref name="row"/>, or null for no row:
+    /// the live cell when its object is a door swung OPEN off its base (<see cref="Doors.OpenDoorState"/>), and
+    /// nothing otherwise — a shut door, a door that starts open, or a cell that is not a door. Out of range is
+    /// null. Returns false when that cannot be told (no object flags loaded, and only a shared-table swing could
+    /// explain the cell): then the cell's row, if any, is to be left as it is.</summary>
+    internal bool TrySavedDoorCell(int x, int y, out Cell? row)
     {
-        if (x < 0 || y < 0 || x >= Xs || y >= Ys) return null;
+        row = null;
+        if (x < 0 || y < 0 || x >= Xs || y >= Ys) return true;
         var live = At(x, y);
-        return Doors.IsOpenDoorState(Id, x, y, live.Obj, Xs, cx => BaseObj(cx, y)) ? live : null;
+        switch (Doors.OpenDoorState(Id, x, y, live.Obj, Xs, cx => BaseObj(cx, y)))
+        {
+            case true: row = live; return true;
+            case false: return true;
+            default: return false;
+        }
     }
 
     /// <summary>Apply this map's saved door cells (<see cref="MapStore.Cells"/>) on top of the sealed base.
     /// Only a row's OBJECT is applied, never its tile or pass, and only while that object is still an open
-    /// state of a door at that cell given today's base (<see cref="Doors.IsOpenDoorState"/>). Any other row is
-    /// deleted with one log line and the cell keeps its base, so a later <c>MapCells.csv</c> or
-    /// <c>Doors.csv</c> change wins over what was saved before it. Restored through <see cref="SetObj"/>, so a
+    /// state of a door at that cell given today's base (<see cref="Doors.OpenDoorState"/>). Any other row is
+    /// skipped with one log line and the cell keeps its base, so a later <c>MapCells.csv</c> or <c>Doors.csv</c>
+    /// change wins over what was saved before it. A skipped row is LEFT in the table: the load path writes
+    /// nothing, so a load never waits on a database write. Such a row goes at the next swing of a door over that
+    /// cell (<see cref="MapStore.SaveDoorRun"/>). A row that cannot be judged (no object flags loaded) is skipped
+    /// too, logged once per process, and comes back at a load once the flags are there. Restored through <see cref="SetObj"/>, so a
     /// restored door is a runtime change like any swing: it is in <see cref="PatchRuns"/> for a client with
     /// its own map copy, and the next 'o' shuts it.
     ///
@@ -114,13 +125,17 @@ public sealed class MapData
         foreach (var c in MapStore.Cells(Id))
         {
             bool inside = c.X < Xs && c.Y < Ys;
-            if (inside && Doors.IsOpenDoorState(Id, c.X, c.Y, c.Obj, Xs, cx => BaseObj(cx, c.Y)))
+            bool? open = inside ? Doors.OpenDoorState(Id, c.X, c.Y, c.Obj, Xs, cx => BaseObj(cx, c.Y)) : false;
+            if (open == true)
             {
                 SetObj(c.X, c.Y, c.Obj);
                 restored++;
                 continue;
             }
-            MapStore.DropCell(Id, c.X, c.Y, c.Obj, inside ? BaseObj(c.X, c.Y) : null);
+            if (open is null) continue;   // can't be judged without object flags; Doors logs that once
+            Log.Info($"   -> map {Id}: skipped saved door cell ({c.X},{c.Y}) obj {c.Obj} — " +
+                     (inside ? $"not an open door state over base obj {BaseObj(c.X, c.Y)}" : "off the map") +
+                     "; the row stays until a door swung there saves over it");
         }
         if (restored > 0) Log.Info($"   -> map {Id}: restored {restored} saved open door cell(s)");
         return restored;

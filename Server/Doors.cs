@@ -124,8 +124,13 @@ public static class Doors
     ///     not per cell, because a 3-wide door's side leaves are solid either way (96/108, 98/110, 99/111 and
     ///     101/113 are all 0x0F); only the middle leaf says which way the door is.</item>
     /// </list>
-    /// <para>A cell whose object equals its base is never an open-door diff, so this is false there.</para></summary>
-    public static bool IsOpenDoorState(ushort map, int x, int y, ushort obj, int width, Func<int, ushort> baseAt)
+    /// <para>A cell whose object equals its base is never an open-door diff, so this is false there.</para>
+    ///
+    /// <para><b>Null means unknown.</b> When no object flags are loaded (<c>SObj.tbl</c> missing or unparsed,
+    /// <see cref="ObjectFlags.Count"/> 0) a shared-table swing cannot be told open from shut, so a cell that only
+    /// such a swing could explain is neither open nor shut: the answer is null, and the save and the load leave
+    /// its row alone (logged once per process). Per-tile runs and "equals its base" need no flags.</para></summary>
+    public static bool? OpenDoorState(ushort map, int x, int y, ushort obj, int width, Func<int, ushort> baseAt)
     {
         if (x < 0 || x >= width || obj == baseAt(x)) return false;
 
@@ -141,6 +146,7 @@ public static class Doors
 
         // The shared table, from each tile close enough for its run to cover x.
         int reach = 1;
+        bool unknown = false;
         foreach (var s in Content.DoorSwaps.Values) reach = Math.Max(reach, Math.Abs(s.StartDx) + s.Objs.Length);
         for (int f = Math.Max(0, x - reach); f <= Math.Min(width - 1, x + reach); f++)
         {
@@ -151,6 +157,7 @@ public static class Doors
             int start = f + swing.StartDx, at = x - start;
             if (at < 0 || at >= swing.Objs.Length || swing.Objs[at] != obj) continue;
             if (start < 0 || start + swing.Objs.Length > width) continue;   // HandleOpen refuses a run off the edge
+            if (ObjectFlags.Count == 0) { unknown = true; continue; }       // no flags: this swing can't be judged
             int wallsBefore = 0, wallsAfter = 0;
             for (int i = 0; i < swing.Objs.Length; i++)
             {
@@ -159,8 +166,17 @@ public static class Doors
             }
             if (wallsAfter < wallsBefore) return true;
         }
-        return false;
+        if (!unknown) return false;
+        if (Interlocked.Exchange(ref _flagsUnknownLogged, 1) == 0)
+            Log.Info("   !! no object flags loaded (SObj.tbl) — saved doors from the shared door table are neither " +
+                     "restored, saved nor cleared until they are");
+        return null;
     }
+
+    private static int _flagsUnknownLogged;
+
+    /// <summary>Let the next unknown judgement log again. Test-only.</summary>
+    internal static void ResetFlagsUnknownLogForTest() => Interlocked.Exchange(ref _flagsUnknownLogged, 0);
 
     /// <summary>How many of the four sides an object walls off (its <c>SObj.tbl</c> flag's set bits).</summary>
     private static int WallSides(ushort obj) => System.Numerics.BitOperations.PopCount((uint)(ObjectFlags.Flag(obj) & 0x0F));

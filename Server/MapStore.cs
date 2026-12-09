@@ -10,11 +10,12 @@ namespace Server;
 /// restart and <c>@reload</c> is a deliberate departure.
 ///
 /// <para>What <c>map_cells</c> holds: one row per cell whose live object is a door's OPEN state and differs
-/// from its base (<see cref="Doors.IsOpenDoorState"/>). A door shut again loses its row; a door that STARTS
+/// from its base (<see cref="Doors.OpenDoorState"/>). A door shut again loses its row; a door that STARTS
 /// open (file, <c>DoorObjects.csv</c> defaultOpen or <c>MapCells.csv</c>) and is shut never gets one, so it comes
 /// back open at the next load. Nothing else a player or script changes is stored. <see cref="MapData"/>
-/// restores a row's object only (never its tile or pass), and drops a row that is no longer an open door
-/// state over today's base.</para>
+/// restores a row's object only (never its tile or pass), and skips (and leaves) a row that is no longer an
+/// open door state over today's base; the next swing of a door over that cell replaces or deletes it. The load
+/// path only reads.</para>
 ///
 /// <para>What this deliberately does NOT store: the <c>.map</c> files (never written by anything in the
 /// server) and authored corrections (<c>MapCells.csv</c>). Rows here are measured against the AUTHORED
@@ -58,7 +59,8 @@ public static class MapStore
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ushort, object> DoorGates = new();
 
     /// <summary>Save the cells of a door run 'o' just swung (<c>Session.HandleOpen</c>, after the swap is sent):
-    /// a row for each cell now held OPEN off its base, and no row for any other (<see cref="MapData.SavedDoorCell"/>).
+    /// a row for each cell now held OPEN off its base, and no row for any other (<see cref="MapData.TrySavedDoorCell"/>).
+    /// A cell that cannot be judged (no object flags loaded) is left as it is.
     ///
     /// <para><b>Serialized per map.</b> The cells are read and written under <see cref="DoorGate"/>, in one
     /// transaction. Two swings of one door from two sessions each swap first and save second; without the gate
@@ -82,9 +84,12 @@ public static class MapStore
             for (int i = 0; i < width; i++)
             {
                 int x = startX + i;
-                if (x >= 0 && x < map.Xs && y >= 0 && y < map.Ys) cells.Add((x, map.SavedDoorCell(x, y)));
+                // A cell that can't be judged (no object flags) keeps whatever row it has: neither written nor deleted.
+                if (x >= 0 && x < map.Xs && y >= 0 && y < map.Ys && map.TrySavedDoorCell(x, y, out var row))
+                    cells.Add((x, row));
             }
             DoorWriteReadProbeForTest?.Invoke(md.Id);   // null except under test; see the field
+            if (cells.Count == 0) return;
             try
             {
                 using var cn = Open();
@@ -126,26 +131,6 @@ public static class MapStore
     /// <summary>Called in <see cref="SaveDoorRun"/> holding the map's door gate, after the cells are read and
     /// before they are written. Test-only: the interleaving facts hold one write here.</summary>
     internal static Action<ushort>? DoorWriteReadProbeForTest;
-
-    /// <summary>Delete a saved row that is no longer an open door state over its base (or lies off the map),
-    /// with one log line. Called by <see cref="MapData.RestoreDoors"/> under the map's door gate; a failed
-    /// delete logs, and the row is dropped again at the next load.</summary>
-    internal static void DropCell(ushort map, int x, int y, ushort savedObj, ushort? baseObj)
-    {
-        Log.Info($"   -> map {map}: dropped saved door cell ({x},{y}) obj {savedObj} — " +
-                 (baseObj is { } b ? $"not an open door state over base obj {b}" : "off the map"));
-        try
-        {
-            using var cn = Open();
-            using var cmd = cn.CreateCommand();
-            cmd.CommandText = "DELETE FROM map_cells WHERE map=$m AND x=$x AND y=$y";
-            cmd.Parameters.AddWithValue("$m", (int)map);
-            cmd.Parameters.AddWithValue("$x", x);
-            cmd.Parameters.AddWithValue("$y", y);
-            cmd.ExecuteNonQuery();
-        }
-        catch (Exception ex) { Log.Error($"map_cells delete failed for ({x},{y}) on map {map} — the row stays and is dropped again at the next load", ex); }
-    }
 
     /// <summary>Every locked tile that has been opened, across all maps — loaded into <see cref="Doors"/> once,
     /// at startup (<see cref="Doors.LoadUnlocks"/>). <c>@reload</c> does not read them again.</summary>
