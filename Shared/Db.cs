@@ -410,8 +410,9 @@ CREATE TABLE IF NOT EXISTS parcels (
 -- door tables) — NOT the diff against the file, and nothing else a player or script changes. Baking
 -- authored corrections in here would make the DB outrank the CSV, and editing the CSV would silently
 -- stop working. The row is DELETED when the door is shut again; a door that starts open and is shut
--- never has one. At load only obj is applied (never tile or pass), and a row that is no longer an open
--- door state over today's baseline is deleted (MapData.RestoreDoors).
+-- never has one. At load only obj is applied (never tile or pass); a row that is no longer an open door
+-- state over today's baseline is skipped and left until a door write over that cell replaces or deletes it
+-- (MapData.RestoreDoors).
 CREATE TABLE IF NOT EXISTS map_cells (
   map  INTEGER NOT NULL,
   x    INTEGER NOT NULL,
