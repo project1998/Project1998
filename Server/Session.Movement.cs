@@ -592,6 +592,7 @@ public sealed partial class Session
     //   patched rectangle (tail 0x44df30 re-renders objects regardless of whether the ground word changed). We
     //   keep the ground word unchanged (tile+pass) and set only the object word to the toggled door id.
     // The next 'o' reads the mutated object back (via MapData.SetObj) and toggles the door closed again.
+    // A door swung open is saved (MapStore.SaveDoorRun, at the end) and restored when the map next loads.
     private void HandleOpen(byte[] dec)
     {
         int dx = 0, dy = 0;
@@ -639,6 +640,13 @@ public sealed partial class Session
         // Mutate the shared map (so a later 'o' can toggle it back), then tell every client on the map to redraw.
         for (int i = 0; i < objs.Length; i++) md.SetObj(sx + i, fy, objs[i]);
         _world.Broadcast(_char.Map, p => p.PatchObjRow((ushort)sx, (ushort)fy, objs));
+
+        // Then save it, outside the world lock (Broadcast has let go of it): a door swung OPEN keeps a map_cells
+        // row per cell and comes back at the next load, restart or @reload; swung shut, its rows go. A door that
+        // starts open and is shut is not saved, so it comes back open. RTK saves no door (sl.c setobject is
+        // memory-only); this is a deliberate departure. One SQLite write on this connection's thread per swing,
+        // serialized per map (MapStore.SaveDoorRun); a failed write logs and the door stays swung.
+        MapStore.SaveDoorRun(md, sx, fy, objs.Length);
     }
 
     // The door-object toggle table now lives in game-data/DoorObjects.csv (RTK open.lua `openDoors`), loaded

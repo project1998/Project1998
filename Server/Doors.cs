@@ -17,9 +17,9 @@ namespace Server;
 /// unlocked (or with no key configured at all, just a flat "no entry") it either falls through to the normal
 /// open/close toggle or, combined with ForceOpen, is simply walkable from then on.
 ///
-/// Runtime unlock state is process-wide, same lifetime as a toggled door's object-id mutation in
-/// <see cref="MapData"/> (resets on <c>@reload</c> / restart) — keyed by the tile the player interacts with
-/// (matches <c>Session.HandleOpen</c>'s faced tile fx,fy).
+/// Runtime unlock state is process-wide, keyed by the tile the player interacts with (matches
+/// <c>Session.HandleOpen</c>'s faced tile fx,fy). It is written through to <c>map_unlocks</c> as it changes and
+/// read back once, at startup (<see cref="LoadUnlocks"/>); <c>@reload</c> neither re-reads nor clears it.
 /// </summary>
 public static class Doors
 {
@@ -103,6 +103,68 @@ public static class Doors
         return (sx, isOpen ? closed : open);
     }
 
+    /// <summary>Is <paramref name="obj"/> the OPEN state of a door at (x,y), given the map's authored base?
+    /// This is the one rule for which door cells are saved (<see cref="MapStore.SaveDoorRun"/>) and which saved
+    /// cells are restored (<see cref="MapData"/>'s load): a cell is saved only while 'o' has swung a door there
+    /// OPEN, away from its base. So a door that starts shut and is opened is saved, and one that starts open
+    /// and is shut is not, and comes back open at the next load. RTK saves no door at all (<c>sl.c</c>
+    /// <c>setobject</c> writes <c>map[m].obj</c> in memory only); keeping an opened one is a deliberate
+    /// departure.
+    ///
+    /// <para><paramref name="baseAt"/> reads the BASE object (file plus the authored layer, never a runtime
+    /// change) at a column of row <paramref name="y"/>; <paramref name="width"/> is the map's width. The
+    /// answer replays what <c>Session.HandleOpen</c> would stamp on that base:</para>
+    /// <list type="bullet">
+    ///   <item>a PER-TILE run (<c>Doors.csv</c> ClosedObj/OpenObj) covering this cell: open is its
+    ///     <c>OpenObjs</c> entry for the cell;</item>
+    ///   <item>otherwise the shared id table (<c>DoorObjects.csv</c>, <see cref="Content.DoorToggleFor"/>),
+    ///     played from every tile whose swing could reach this cell, using that tile's base object. The table
+    ///     does not say which side is open, so the object flags do (<see cref="ObjectFlags"/>): the swing
+    ///     OPENS when the wall sides its run stamps add up to fewer than the base run's. Summed over the RUN,
+    ///     not per cell, because a 3-wide door's side leaves are solid either way (96/108, 98/110, 99/111 and
+    ///     101/113 are all 0x0F); only the middle leaf says which way the door is.</item>
+    /// </list>
+    /// <para>A cell whose object equals its base is never an open-door diff, so this is false there.</para></summary>
+    public static bool IsOpenDoorState(ushort map, int x, int y, ushort obj, int width, Func<int, ushort> baseAt)
+    {
+        if (x < 0 || x >= width || obj == baseAt(x)) return false;
+
+        // Per-tile runs on this row: the run that tile's 'o' stamps when it opens.
+        var config = Volatile.Read(ref Config);
+        foreach (var (key, cfg) in config)
+        {
+            if (key.map != map || key.y != y) continue;
+            if (cfg is not { ClosedObjs: { Length: > 0 }, OpenObjs: { Length: > 0 } open }) continue;
+            int k = x - (key.x + cfg.StartDx);
+            if (k >= 0 && k < open.Length && open[k] == obj) return true;
+        }
+
+        // The shared table, from each tile close enough for its run to cover x.
+        int reach = 1;
+        foreach (var s in Content.DoorSwaps.Values) reach = Math.Max(reach, Math.Abs(s.StartDx) + s.Objs.Length);
+        for (int f = Math.Max(0, x - reach); f <= Math.Min(width - 1, x + reach); f++)
+        {
+            // A tile with its own run never reaches the shared table (HandleOpen tries the per-tile run first).
+            if (config.TryGetValue((map, (ushort)f, (ushort)y), out var own) &&
+                own is { ClosedObjs: { Length: > 0 }, OpenObjs: { Length: > 0 } }) continue;
+            if (Content.DoorToggleFor(baseAt(f)) is not { } swing) continue;
+            int start = f + swing.StartDx, at = x - start;
+            if (at < 0 || at >= swing.Objs.Length || swing.Objs[at] != obj) continue;
+            if (start < 0 || start + swing.Objs.Length > width) continue;   // HandleOpen refuses a run off the edge
+            int wallsBefore = 0, wallsAfter = 0;
+            for (int i = 0; i < swing.Objs.Length; i++)
+            {
+                wallsBefore += WallSides(baseAt(start + i));
+                wallsAfter  += WallSides(swing.Objs[i]);
+            }
+            if (wallsAfter < wallsBefore) return true;
+        }
+        return false;
+    }
+
+    /// <summary>How many of the four sides an object walls off (its <c>SObj.tbl</c> flag's set bits).</summary>
+    private static int WallSides(ushort obj) => System.Numerics.BitOperations.PopCount((uint)(ObjectFlags.Flag(obj) & 0x0F));
+
     /// <summary>Has this locked tile been unlocked? Survives restarts (<c>map_unlocks</c>) — a door whose key
     /// was consumed must not relock, or the key is gone and the door is shut again.</summary>
     public static bool IsUnlocked(ushort map, ushort x, ushort y) { lock (Lock) return Unlocked.Contains((map, x, y)); }
@@ -121,8 +183,9 @@ public static class Doors
         MapStore.SetUnlocked(map, x, y, false);
     }
 
-    /// <summary>Load the persisted unlock set. Called at startup and on <c>@reload</c>; replaces whatever is
-    /// in memory, so a row deleted straight out of the DB takes effect on reload.</summary>
+    /// <summary>Load the persisted unlock set, replacing whatever is in memory. Called once, at startup.
+    /// <c>@reload</c> does not call it, so a row changed straight in the database takes effect at the next
+    /// restart.</summary>
     public static void LoadUnlocks()
     {
         var rows = MapStore.Unlocks();

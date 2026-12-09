@@ -56,8 +56,9 @@ Map,X,Y,Tile,Pass,Obj,Sources
 3811,57,19,859,0,,live-obs-brian
 #
 # Arctic Village (3811) building doors — authored OPEN so they start open every restart. Door graphics live
-# in the RUNTIME layer (MapData.SetObj from 'o'), and nothing persists that layer — MapStore.Cells is only
-# ever READ, never written — so without these rows every door in the village would slam shut on restart.
+# in the RUNTIME layer (MapData.SetObj from 'o'), which saves only a door a player swung OPEN off this base
+# (MapStore.SaveDoorRun) — so with these rows a door someone shuts comes back open at the next load, and
+# without them every door in the village would start shut.
 # Per-tile here rather than DoorObjects.csv's defaultOpen flag, which is keyed by object id and would swing
 # open every 340/346 door in the game.
 #   Arctic Tavern, both doors: 340/341 <-> 360/361 (RTK open.lua, +20)
