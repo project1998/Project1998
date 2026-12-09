@@ -2128,9 +2128,10 @@ every sheet-2 cell into an unrelated sheet-1 tile.
 pass flag and re-packs them as `(index & 0x3FFF) | (pass << 14)` (`MapData.GroundWord`, `MapCell.Write`), so a
 cell whose pass flag the server has changed goes out on the other sheet: pass 0 on a sheet-2 cell sends a
 sheet-1 word, pass 3 on a sheet-1 cell a sheet-2 word. That happens for an authored `game-data/MapCells.csv` row
-that sets `Pass` (six cells today), a `Doors.csv` ForceOpen tile (none today), a persisted runtime cell whose
-pass changed, and, while a GM has `@clip` on, every blocked cell (`Session.SendMapRect` streams pass as 0, so
-each sheet-2 cell goes out as sheet 1 until clip is turned off and the window is re-sent).
+that sets `Pass` (six cells today), a `Doors.csv` ForceOpen tile (none today), and, while a GM has `@clip` on, every blocked cell (`Session.SendMapRect` streams pass as 0, so
+each sheet-2 cell goes out as sheet 1 until clip is turned off and the window is re-sent). A saved door
+(`map_cells`, `MapData.RestoreDoors`) is not one of them: a restore applies the saved object only, never a tile or
+pass.
 
 No leading flag byte on either client. Receive handler `0x44fb90` writes
 each cell into the client's **live map array** and then redraws the patched rect, so the write itself is not

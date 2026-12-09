@@ -1,5 +1,8 @@
 Map,X,Y,Locked,Key,ConsumeKey,ForceOpen,StartDx,ClosedObj,OpenObj,DefaultClosed,Sources
-4717,17,18,1,,1,0,0,5;6;7;8,15;16;17;18,1,tswolf-newbie-guide
+# City Limits gate (4717, 17-20,18): starts shut (DefaultClosed) but is NOT locked, matching RTK, whose open.lua
+# doorLockedCheck locks only Carnage Hall, Tower Arena and Nagnag's Courtyard. 'o' opens it from any leaf like
+# any other gate, and an opened gate is saved like any door. (It was Locked with no key, keyed to this leaf only.)
+4717,17,18,0,,1,0,0,5;6;7;8,15;16;17;18,1,tswolf-newbie-guide
 # Laptev Crafter's door, Arctic Village (3811). RTK's open.lua has NO rule for object ids 356-359, so 'o'
 # found nothing to toggle to and silently did nothing. Per user direction it borrows the Taimyr Butcher
 # door's open leaves (366/367).

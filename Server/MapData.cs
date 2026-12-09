@@ -28,10 +28,11 @@ namespace Server;
 /// </list>
 /// <para>Two diffs fall out, each with exactly one consumer. <see cref="PatchRuns"/> is live-vs-FILE — the
 /// cells where a cached client's own picture disagrees with ours, replayed as 0x06 patches on map entry.
-/// <see cref="RuntimeCells"/> is live-vs-BASE — world state a player created, and the only thing worth
-/// persisting. Persisting against the base rather than the file is what keeps <c>MapCells.csv</c>
-/// authoritative: bake authored corrections into the DB and editing the CSV would silently stop
-/// working.</para>
+/// <see cref="RuntimeCells"/> is live-vs-BASE — world state a player created. Of that, only a door a player
+/// swung OPEN is saved (<see cref="MapStore.SaveDoorRun"/>, <see cref="Doors.OpenDoorState"/>) and restored
+/// at load (<see cref="RestoreDoors"/>). Saving against the base rather than the file is what keeps
+/// <c>MapCells.csv</c> authoritative: bake authored corrections into the DB and editing the CSV would silently
+/// stop working.</para>
 ///
 /// <para>Both diffs are stored SPARSELY (the value the cell moved off, for the cells that moved). Full
 /// parallel arrays would triple the memory of every cached map — and the cache holds every map anyone
@@ -74,9 +75,71 @@ public sealed class MapData
     /// <summary>This cell as it stands right now.</summary>
     public Cell At(int x, int y) { int i = y * Xs + x; return new Cell(_tile[i], _pass[i], _obj[i]); }
 
-    /// <summary>Has RUNTIME (not authoring) moved this cell off the authored baseline? Callers that persist
-    /// use this to decide between writing a row and deleting one — see <c>MapStore.Persist</c>.</summary>
+    /// <summary>Has RUNTIME (not authoring) moved this cell off the authored baseline?</summary>
     public bool IsRuntimeChanged(int x, int y) { lock (_gate) return _vsBase.ContainsKey(y * Xs + x); }
+
+    /// <summary>The object this cell holds in the BASE layer (file plus the authored overrides), whatever
+    /// runtime has done to it since. What <see cref="Doors.OpenDoorState"/> measures a door against.</summary>
+    internal ushort BaseObj(int x, int y)
+    {
+        int i = y * Xs + x;
+        lock (_gate) return _vsBase.TryGetValue(i, out var b) ? b.Obj : _obj[i];
+    }
+
+    /// <summary>This cell as a <c>map_cells</c> row should hold it, in <paramref name="row"/>, or null for no row:
+    /// the live cell when its object is a door swung OPEN off its base (<see cref="Doors.OpenDoorState"/>), and
+    /// nothing otherwise — a shut door, a door that starts open, or a cell that is not a door. Out of range is
+    /// null. Returns false when that cannot be told (no object flags loaded, and only a shared-table swing could
+    /// explain the cell): then the cell's row, if any, is to be left as it is.</summary>
+    internal bool TrySavedDoorCell(int x, int y, out Cell? row)
+    {
+        row = null;
+        if (x < 0 || y < 0 || x >= Xs || y >= Ys) return true;
+        var live = At(x, y);
+        switch (Doors.OpenDoorState(Id, x, y, live.Obj, Xs, cx => BaseObj(cx, y)))
+        {
+            case true: row = live; return true;
+            case false: return true;
+            default: return false;
+        }
+    }
+
+    /// <summary>Apply this map's saved door cells (<see cref="MapStore.Cells"/>) on top of the sealed base.
+    /// Only a row's OBJECT is applied, never its tile or pass, and only while that object is still an open
+    /// state of a door at that cell given today's base (<see cref="Doors.OpenDoorState"/>). Any other row is
+    /// skipped with one log line and the cell keeps its base, so a later <c>MapCells.csv</c> or <c>Doors.csv</c>
+    /// change wins over what was saved before it. A skipped row is LEFT in the table: the load path writes
+    /// nothing, so a load never waits on a database write. Such a row goes at the next swing of a door over that
+    /// cell (<see cref="MapStore.SaveDoorRun"/>). A row that cannot be judged (no object flags loaded) is skipped
+    /// too, logged once per process, and comes back at a load once the flags are there. Restored through <see cref="SetObj"/>, so a
+    /// restored door is a runtime change like any swing: it is in <see cref="PatchRuns"/> for a client with
+    /// its own map copy, and the next 'o' shuts it.
+    ///
+    /// <para>Called by <see cref="For(ushort, ushort, ushort)"/> holding this map's door gate
+    /// (<see cref="MapStore.DoorGate"/>), so no door write for the map lands between the read and the moment
+    /// the map is published to the cache. A failed read logs (<see cref="MapStore.Cells"/>) and the map loads
+    /// without its saved doors.</para></summary>
+    internal int RestoreDoors()
+    {
+        int restored = 0;
+        foreach (var c in MapStore.Cells(Id))
+        {
+            bool inside = c.X < Xs && c.Y < Ys;
+            bool? open = inside ? Doors.OpenDoorState(Id, c.X, c.Y, c.Obj, Xs, cx => BaseObj(cx, c.Y)) : false;
+            if (open == true)
+            {
+                SetObj(c.X, c.Y, c.Obj);
+                restored++;
+                continue;
+            }
+            if (open is null) continue;   // can't be judged without object flags; Doors logs that once
+            Log.Info($"   -> map {Id}: skipped saved door cell ({c.X},{c.Y}) obj {c.Obj} — " +
+                     (inside ? $"not an open door state over base obj {BaseObj(c.X, c.Y)}" : "off the map") +
+                     "; the row stays until a door swung there saves over it");
+        }
+        if (restored > 0) Log.Info($"   -> map {Id}: restored {restored} saved open door cell(s)");
+        return restored;
+    }
 
     /// <summary>The one mutation path. <paramref name="authored"/> distinguishes a content correction
     /// (part of the baseline, never persisted) from a runtime change (world state, persisted).
@@ -123,7 +186,8 @@ public sealed class MapData
     /// <summary>End the authoring phase. Everything after this counts as runtime world state.</summary>
     public void SealBaseline() { lock (_gate) _baselineSealed = true; }
 
-    /// <summary>Apply a RUNTIME change (door toggle, GM edit, event script). Persisted by the caller.</summary>
+    /// <summary>Apply a RUNTIME change (door toggle, GM edit, event script). Not persisted: only a door 'o'
+    /// swings open is (<see cref="MapStore.SaveDoorRun"/>).</summary>
     public void SetCell(int x, int y, ushort? tile, ushort? pass, ushort? obj) => Set(x, y, tile, pass, obj, false);
 
     /// <summary>Change the object tile at (x,y) — the door toggle ('o'/0x20) uses this. The cache is
@@ -407,6 +471,10 @@ public sealed class MapData
     /// lock, so every player on every map froze for the duration. Now the dictionary lock is only ever held
     /// for a lookup or an insert, and concurrent callers for the same map queue on that map's own gate.</para>
     ///
+    /// <para>The saved-door read (<see cref="RestoreDoors"/>) and the insert also hold the map's door gate
+    /// (<see cref="MapStore.DoorGate"/>), which only that map's door writes take, so on a miss a caller can
+    /// also wait out one door write for the same map.</para>
+    ///
     /// <para>Hot path (a cache hit) is unchanged: one uncontended lock and a dictionary probe. Callers on a
     /// latency-critical path should still <see cref="Prewarm"/> before taking a lock of their own.</para></summary>
     public static MapData? For(ushort id, ushort xs, ushort ys)
@@ -428,17 +496,57 @@ public sealed class MapData
             lock (Cache)
                 if (Cache.TryGetValue(id, out var done)) return done;
 
-            var md = Load(id, xs, ys);   // slow: disk + decode + SQLite. NO global lock held.
+            var md = Load(id, xs, ys);   // slow: disk + decode. NO global lock held.
 
-            lock (Cache)
+            // The saved doors (SQLite) and the publish, under this map's door gate and nothing wider. A door
+            // write for this map (MapStore.SaveDoorRun) takes the same gate and saves what the CACHED instance
+            // shows, so it lands either before this read (and is restored here) or after the publish (and
+            // saves this instance's cells): the saved rows and the map players are given cannot disagree,
+            // even when a session still holding the pre-@reload instance swings a door meanwhile.
+            lock (MapStore.DoorGate(id))
             {
-                // Invalidate() may have run while we were loading. It clears the gates too, so this entry
-                // would be a stale read of the pre-reload file — drop it and let the next caller re-load.
-                if (!LoadGates.ContainsKey(id)) return md;
-                Cache[id] = md;
+                md?.RestoreDoors();
+                RestoredProbeForTest?.Invoke(id);   // null except under test; see the field
+                lock (Cache)
+                {
+                    // Invalidate() may have run while we were loading. It clears the gates too, so this entry
+                    // would be a stale read of the pre-reload file — drop it and let the next caller re-load.
+                    if (!LoadGates.ContainsKey(id)) return md;
+                    Cache[id] = md;
+                }
             }
             return md;
         }
+    }
+
+    /// <summary>Called in <see cref="For(ushort, ushort, ushort)"/> after a fresh load's saved doors are applied
+    /// and before it is published to the cache, holding the map's door gate. Test-only: the reload-race facts
+    /// hold a load here to show a door write cannot land in that window.</summary>
+    internal static Action<ushort>? RestoredProbeForTest;
+
+    /// <summary>The instance the cache holds for <paramref name="id"/> right now, or null — never loads. What a
+    /// door write saves from (<see cref="MapStore.SaveDoorRun"/>): after <c>@reload</c> a session may still hold
+    /// the instance from before it, and the rows must match the map the next player is given.</summary>
+    internal static MapData? Cached(ushort id)
+    {
+        lock (Cache) return Cache.TryGetValue(id, out var md) ? md : null;
+    }
+
+    /// <summary>A fresh, UNCACHED load of <paramref name="id"/> with its saved doors applied, the way a restart
+    /// would build it. Test-only: the cache and every other map are left alone.</summary>
+    internal static MapData? LoadFreshForTest(ushort id)
+    {
+        if (!Content.Maps.TryGetValue(id, out var mi)) return null;
+        var md = Load(id, mi.Xs, mi.Ys);
+        lock (MapStore.DoorGate(id)) md?.RestoreDoors();
+        return md;
+    }
+
+    /// <summary>Drop one map from the cache, as <see cref="Invalidate"/> does for all of them. Test-only, so a
+    /// fact can start from a fresh load of a map no other test uses without clearing everyone else's.</summary>
+    internal static void ForgetForTest(ushort id)
+    {
+        lock (Cache) { Cache.Remove(id); LoadGates.Remove(id); }
     }
 
     /// <summary>Is <paramref name="id"/> already in the cache? Test-only, and it exists for one assertion:
@@ -470,8 +578,10 @@ public sealed class MapData
     /// <summary>Drop every cached map so the next <see cref="For(ushort, ushort, ushort)"/> re-reads the <c>.map</c> file from disk.
     /// Called by the hot-reload path (<c>@reload</c>): a changed <c>TK&lt;id&gt;.map</c> (terrain / object edits)
     /// or a changed <c>MapCells.csv</c> then takes effect for anyone who re-enters or re-requests the map, no
-    /// server restart needed. Runtime state (open doors) SURVIVES this — it is reloaded from the database on
-    /// the next load, so a reload no longer slams every door shut the way it used to.</summary>
+    /// server restart needed. A door a player opened SURVIVES this: it is saved in <c>map_cells</c> as it swings
+    /// (<see cref="MapStore.SaveDoorRun"/>) and the next load restores it (<see cref="RestoreDoors"/>), unless
+    /// the new base makes it no longer an open door state. A door that starts open and was shut comes back
+    /// open; nothing else a player changed is kept.</summary>
     public static void Invalidate()
     {
         // Gates go too: a load in flight right now was started against the OLD files, so its result must not
@@ -543,16 +653,14 @@ public sealed class MapData
 
         md.SealBaseline();
 
-        // ---- RUNTIME layer: world state players created, restored from SQLite -------------------------
-        int restored = 0;
-        foreach (var c in MapStore.Cells(id)) { md.SetCell(c.X, c.Y, c.Tile, c.Pass, c.Obj); restored++; }
+        // ---- RUNTIME layer: the doors players opened, restored from SQLite by the caller --------------
+        // (RestoreDoors, under the map's door gate; see For()).
 
         var notes = new List<string>();
         if (opened  > 0) notes.Add($"{opened} door cell(s) opened by default");
         if (shut    > 0) notes.Add($"{shut} door(s) closed by config");
         if (forced  > 0) notes.Add($"{forced} force-open tile(s)");
         if (patched > 0) notes.Add($"{patched} authored cell override(s)");
-        if (restored> 0) notes.Add($"{restored} persisted runtime cell(s)");
         Log.Info($"   -> loaded map TK{id}.map ({xs}x{ys}, {cells} cells) from {path}" +
                  (notes.Count > 0 ? " — " + string.Join(", ", notes) : ""));
         return md;

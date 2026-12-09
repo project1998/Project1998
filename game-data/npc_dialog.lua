@@ -728,9 +728,9 @@ function npcs.WoodlandGuardNpc(ctx)
   ctx:say("You have done well. I can now permit you to enter the city, go on your way, and keep on the right side of the law.")
   ctx:sayItem("novice_sword",
     "To help you defend against the lawless and some of those tougher critters, here's a sword that will hit a little harder than that stick your carrying.")
-  -- He says he's letting you through, so he does. The gate itself (4717 17..20,18) is scenery in a solid
-  -- wall band and stays shut -- passing it is HIS act, not a tile you walk over, which is also the only
-  -- reason 4718 is reachable at all (there is no walk-in warp into Angel's Blessing).
+  -- He says he's letting you through, so he does. The gate itself (4717 17..20,18) starts shut and opens
+  -- with 'o' like any gate (no lock, as RTK; see Doors.csv), but opening it leads nowhere new: 4717 has no
+  -- walk-in warp to 4718, so passing on is still HIS act -- this warp is the only way into Angel's Blessing.
   ctx:warp(4718, 9, 18)
 end
 
