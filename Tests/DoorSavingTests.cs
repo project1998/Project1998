@@ -19,7 +19,9 @@ namespace Tests;
 ///     <c>DoorObjects.csv</c> delta row, +20);</item>
 ///   <item>map 3502, a 3-wide 96/97/98 door at (4-6,9): 'o' on the middle leaf stamps 108/109/110, whose side
 ///     leaves are as solid as the shut ones (0x0F), so only the run's sum of wall sides says it opened;</item>
-///   <item>map 1000, a 15-18 city gate at (7-10,3) that ships OPEN: 'o' on (7,3) shuts it to 5-8.</item>
+///   <item>map 1000, a 15-18 city gate at (7-10,3) that ships OPEN: 'o' on (7,3) shuts it to 5-8;</item>
+///   <item>map 4717 City Limits, a gate at (17-20,18) that <c>Doors.csv</c> starts shut (DefaultClosed, 5-8) and,
+///     as RTK, does not lock.</item>
 /// </list></para>
 ///
 /// <para>In <c>"world"</c>: it shares that collection's <see cref="World"/>, sets the door-write probes (static
@@ -28,7 +30,7 @@ namespace Tests;
 [Collection("world")]
 public class DoorSavingTests
 {
-    internal const ushort ShutDoorMap = 3960, WideDoorMap = 3502, OpenGateMap = 1000;
+    internal const ushort ShutDoorMap = 3960, WideDoorMap = 3502, OpenGateMap = 1000, CityLimits = 4717;
 
     private readonly SessionFixture _fx;
 
@@ -113,6 +115,36 @@ public class DoorSavingTests
             Assert.Equal(341, fresh.Obj(16, 6));
             Assert.Contains(fresh.PatchRuns(), r => r.Y == 6 && r.X <= 15 && 15 < r.X + r.Objs.Length
                                                    && r.Objs[15 - r.X] == 360);
+        });
+    }
+
+    /// <summary>City Limits' gate is not locked (as RTK, whose <c>open.lua</c> <c>doorLockedCheck</c> locks only
+    /// Carnage Hall, Tower Arena and Nagnag's Courtyard): 'o' at any of its four leaves opens the whole 15-18 run
+    /// with no "The door is locked." line, the run is saved a row per cell, and a fresh load brings it back open.
+    /// Falsified by putting the lock back (<c>Locked</c> 1 on the <c>4717,17,18</c> row of <c>Doors.csv</c>): red
+    /// at leaf 17, where the lock was keyed, with the locked line and the gate still shut. Leaves 18-20 opened even
+    /// with the lock, which was the gap.</summary>
+    [Theory]
+    [InlineData(17)]
+    [InlineData(18)]
+    [InlineData(19)]
+    [InlineData(20)]
+    public void CityLimitsGateOpensFromEveryLeafAndIsSaved(int leaf)
+    {
+        using var db = new IsolatedDatabase();
+        OnMap(db, CityLimits, () =>
+        {
+            var (a, _) = Stand(db, $"GateLeaf{leaf}", CityLimits, (ushort)leaf, 19, dir: 0);
+            Assert.Equal(new ushort[] { 5, 6, 7, 8 }, Objs(Live(CityLimits), 17, 18, 4));
+
+            Open(a);
+
+            Assert.DoesNotContain(TextSent(a), t => t.Contains("The door is locked.", StringComparison.Ordinal));
+            Assert.Equal(new ushort[] { 15, 16, 17, 18 }, Objs(Live(CityLimits), 17, 18, 4));
+            var rows = Rows(db, CityLimits);
+            Assert.Equal(new[] { (17, 18, 15), (18, 18, 16), (19, 18, 17), (20, 18, 18) },
+                         rows.Select(r => (r.X, r.Y, r.Obj)).ToArray());
+            Assert.Equal(new ushort[] { 15, 16, 17, 18 }, Objs(MapData.LoadFreshForTest(CityLimits)!, 17, 18, 4));
         });
     }
 
@@ -333,6 +365,19 @@ public class DoorSavingTests
     }
 
     private readonly List<Session> _entered = new();
+    private readonly Dictionary<Session, RecordingOutbound> _outbound = new();
+
+    /// <summary>Every frame sent to <paramref name="s"/>, decrypted and read as text, so a fact can look for a
+    /// line such as "The door is locked." wherever it was carried.</summary>
+    private List<string> TextSent(Session s)
+    {
+        var texts = new List<string>();
+        foreach (var frame in _outbound[s].Frames)
+            if (Protocol.Tk495.TkPacket.TryParse(frame, out var pkt, out _))
+                texts.Add(System.Text.Encoding.ASCII.GetString(
+                    Protocol.Tk495.TkCrypt.Crypt(pkt.Body, pkt.Increment, Protocol.Tk495.TkCrypt.LoginKey)));
+        return texts;
+    }
 
     /// <summary>A session standing at (x,y) on <paramref name="map"/>, facing <paramref name="dir"/>
     /// (0=N 1=E 2=S 3=W), whose character store is this fact's own database.</summary>
@@ -347,9 +392,11 @@ public class DoorSavingTests
             Name = name, Map = map, X = x, Y = y, MapXs = mi.Xs, MapYs = mi.Ys, Dir = dir,
         };
         c.SettingFlags &= ~Character.SettingBit(4);   // no advice hint (SessionFixture.PlayerWith's reason)
-        var s = new Session(new RecordingOutbound($"recorder:{name}"), 2005, db.Store, _fx.World, c);
+        var o = new RecordingOutbound($"recorder:{name}");
+        var s = new Session(o, 2005, db.Store, _fx.World, c);
         _fx.World.EnterMap(s, map);
         _entered.Add(s);
+        _outbound[s] = o;
         return (s, c);
     }
 
