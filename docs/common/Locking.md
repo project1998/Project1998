@@ -21,8 +21,16 @@ Outermost first. A thread may hold locks from several rows, but **only ever in t
 | 3 | **World lock** — `World._lock` | one, process-wide | the maps: player lists, mob lists, ground items, spawn rosters, traps, weather |
 | 3 | **Session viewport lock** — `Session.EnterView()` | one per player | `_shownMobs`, `_shownPeers`, `_shownItems`, `_edge*`, the trap/warp markers |
 | 4 | **Session write gate** — `Session._writeGate` | one per player | the character row's DB write, and its ordering |
+| 5 | **Map door gate** — `MapStore.DoorGate(map)` | one per map id | that map's `map_cells` door writes (`MapStore.SaveDoorRun`, one SQLite transaction) and a cache-miss load's saved-door read and publish (`MapData.For`, `RestoreDoors`) |
 
 Rows 3 are siblings: nothing takes both, and neither may be held while entering row 1 or 2.
+
+Row 5 is innermost. A load takes it after that map's load gate (`MapData.For`'s per-map gate, which is outside
+this table), and a door write takes it from `Session.HandleOpen` under the swinging session's monitor, with no
+world lock. Under it only the map cache's own lock, a map's cell lock, `ObjectFlags`' lock and SQLite are taken,
+never a load gate, the world lock, a session lock or the Lua gate. A door write holds it across its SQLite
+transaction, so a cache-miss load of the same map can wait out one door write: up to `Db.BusyTimeoutMs` (5 s)
+when another connection holds the database. The load itself only reads.
 
 Two consequences of the gate's slow path, both easy to miss. A **contended** cast is two critical sections
 with a gap, not one — the monitor is dropped while waiting — so `Handle`'s "a packet is atomic" holds for
