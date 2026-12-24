@@ -42,6 +42,15 @@ public static class ObjectFlags
 {
     public const byte Up = 1, Down = 2, Right = 4, Left = 8;
 
+    // Publication. Session and world threads read this reference with no lock while a reload replaces it, so in
+    // the server every read is a Volatile.Read and every write a Volatile.Write, as Content publishes its snapshot
+    // (one test, DoorSavingReloadTests, sets the field by reflection to stand in for a missing table). A table
+    // is filled, overrides included, before it is written here and never changed afterwards, so a reader that
+    // sees the reference sees the whole table: the old one or the new one.
+    //
+    // Every write in the server is also made under _lock, which Load holds from its first look at this field to
+    // its publish. So Invalidate and CommitOverrides cannot land inside a rebuild: they wait for it and then drop
+    // its table, and a table built from the overrides of before a commit is never the cached one after it.
     private static byte[]? _flags;
     private static IReadOnlyList<(int Id, byte Flag)>? _overrides;
     private static readonly object _lock = new();
@@ -49,7 +58,7 @@ public static class ObjectFlags
     /// <summary>Drop the cached SObj table so the next <see cref="Flag"/> reapplies the overrides most
     /// recently staged by <c>Content.Load</c>. Called from the hot-reload path (<c>@reload</c>) alongside
     /// <see cref="MapData.Invalidate"/>.</summary>
-    public static void Invalidate() { lock (_lock) _flags = null; }
+    public static void Invalidate() { lock (_lock) Volatile.Write(ref _flags, null); }
 
     internal sealed record PreparedOverrides(IReadOnlyList<(int Id, byte Flag)> Value);
 
@@ -62,7 +71,7 @@ public static class ObjectFlags
         lock (_lock)
         {
             _overrides = prepared.Value;
-            _flags = null;
+            Volatile.Write(ref _flags, null);
         }
     }
 
@@ -70,12 +79,12 @@ public static class ObjectFlags
     /// anything above is an id the 4.x client has no record for. 0 means the table is missing, in which case
     /// callers must NOT treat every id as unknown. Used by <see cref="TileTranslation.Object"/> to keep an
     /// out-of-range id off a 4.95 client, which indexes its own copy with no bounds check.</summary>
-    public static int Count => Math.Max(0, (_flags ?? Load()).Length - 1);
+    public static int Count => Math.Max(0, (Volatile.Read(ref _flags) ?? Load()).Length - 1);
 
     /// <summary>The SObj.tbl flag byte for an object-tile id (0 if unknown / no object / table missing).</summary>
     public static byte Flag(int objId)
     {
-        var f = _flags ?? Load();
+        var f = Volatile.Read(ref _flags) ?? Load();
         return (objId >= 0 && objId < f.Length) ? f[objId] : (byte)0;
     }
 
@@ -99,12 +108,12 @@ public static class ObjectFlags
     {
         lock (_lock)
         {
-            if (_flags != null) return _flags;
+            if (Volatile.Read(ref _flags) is { } current) return current;   // another thread built it while this one waited
             var path = Locate();
             if (path is null)
             {
                 Log.Info("   !! SObj.tbl not found — object-wall collision disabled (mobs/players use pass flag only)");
-                return _flags = Array.Empty<byte>();
+                return Publish(Array.Empty<byte>());
             }
             try
             {
@@ -131,14 +140,21 @@ public static class ObjectFlags
                     if (id >= 0 && id < flags.Length && flags[id] != flag) { flags[id] = flag; applied++; }
                 Log.Info($"   -> loaded SObj.tbl ({count} objects) from {path}" +
                          (applied > 0 ? $" — {applied} sprite flag(s) overridden by ObjectFlagOverrides.csv" : ""));
-                return _flags = flags;
+                return Publish(flags);
             }
             catch (Exception e)
             {
                 Log.Error("SObj.tbl parse failed — object-wall collision DISABLED for this run", e);
-                return _flags = Array.Empty<byte>();
+                return Publish(Array.Empty<byte>());
             }
         }
+    }
+
+    /// <summary>Make a finished table the live one. Called by <see cref="Load"/> only, holding <c>_lock</c>.</summary>
+    private static byte[] Publish(byte[] table)
+    {
+        Volatile.Write(ref _flags, table);
+        return table;
     }
 
     /// <summary>The (objectId, flag) pairs in <c>game-data/ObjectFlagOverrides.csv</c> — "Obj,Flag,Note",
