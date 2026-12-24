@@ -360,17 +360,24 @@ public sealed class CharacterStore
     // One-time import of the legacy state/chars/*.json into the DB. Idempotent: each record is inserted
     // only if that username is absent (INSERT OR IGNORE), so it never clobbers newer DB state and is safe
     // to run from both processes and on every startup. The JSON files are left in place as a backup.
+    //
+    // Best-effort: a failure abandons the files after it and the start goes on, because a fresh database still
+    // works and the next start tries again. It is never silent: a character that exists only as a file is refused
+    // at arrival until a start imports it, and the warning is the one line that says why (#436).
     private void MigrateFromJsonIfNeeded()
     {
+        string[]? files = null;   // null until the folder has been listed
+        int tried = 0;            // files begun, so files[tried - 1] is the one a failure stopped at
+        int migrated = 0;
         try
         {
             if (!System.IO.Directory.Exists(_jsonDir)) return;
-            var files = System.IO.Directory.GetFiles(_jsonDir, "*.json");
+            files = System.IO.Directory.GetFiles(_jsonDir, "*.json");
             if (files.Length == 0) return;
 
-            int migrated = 0;
             foreach (var f in files)
             {
+                tried++;
                 Character? c;
                 try { c = Deserialize(File.ReadAllText(f)); }
                 catch (Exception e)
@@ -392,11 +399,29 @@ public sealed class CharacterStore
                 cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                 if (cmd.ExecuteNonQuery() > 0) migrated++;
             }
-            if (migrated > 0)
-                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] [db] migrated {migrated} character(s) " +
-                                  $"from {_jsonDir} into {Directory} (JSON files kept as backup)");
         }
-        catch { /* migration is best-effort; a fresh DB still works */ }
+        catch (Exception e)
+        {
+            string stopped = files is null || tried == 0
+                ? $"Legacy character import failed before any file was tried: '{_jsonDir}' could not be listed"
+                : $"Legacy character import stopped at '{files[tried - 1]}', file {tried} of {files.Length}: " +
+                  $"{migrated} imported before it, {files.Length - tried} not tried";
+            LogImport(() => Warn($"{stopped}. The next start tries again. " +
+                                 $"{e.GetType().Name}: {e.Message.ReplaceLineEndings(" ")}"));
+            return;
+        }
+
+        if (migrated > 0)
+            LogImport(() => Log.Info($"[db] migrated {migrated} character(s) from {_jsonDir} into {Directory} " +
+                                     "(JSON files kept as backup)"));
+    }
+
+    /// <summary>Write one line about the import. This runs inside every constructor of the store, so inside both
+    /// servers' start: a sink that throws must not stop a start that the import itself never stops.</summary>
+    private static void LogImport(Action write)
+    {
+        try { write(); }
+        catch { /* the line is lost; the store is still good */ }
     }
 
     /// <summary>
