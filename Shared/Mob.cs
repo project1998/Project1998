@@ -186,7 +186,7 @@ public sealed class Mob
     /// (<c>rtk/src/map/sl.c</c> mobl_setduration); a curse's <c>uncast</c> takes its armour back off.
     /// <para>What belongs to the status is told apart by the spell key the slot holds. Every curse writes its slot, its
     /// armour entry and its graphic under the one key (<c>sp.Key</c> at each curse's call into
-    /// <c>World.ApplyMobStatus</c> and <c>World.ApplyMobBuff</c>; the trap's own key for tripwire), so an armour entry
+    /// <c>World.ApplyMobCurse</c>; the trap's own key for tripwire), so an armour entry
     /// or a graphic under any other key (a Valor cast on the creature, a venom's flash, a sleep's drowse) is left as it
     /// is. A slot with no key (a non-spell source) is only freed. Caller holds <c>World._lock</c>, as for every write to
     /// these fields.</para></summary>

@@ -2213,6 +2213,9 @@ public sealed partial class Session
     // (LuaCurseAround, LuaCurseAimed): the slot, the armour and the graphic share the one key and the one end, so the
     // graphic stops with the curse however it ends (its time, Mob.EndStatus). beatAnim 0 draws none. A player is
     // unchanged: no beat on a player (ReceiveCurse).
+    // The verb asked for the slot before it rolled and paid, but another caster's curse can fill it since (#444). The
+    // creature then keeps that curse alone: no armour, no graphic. The caster reads the line the verb's own check gives
+    // for a filled slot, in place of "You cast X."; the mana is spent, as on a lost roll.
     internal void LuaApplyCurse(string category, string stat, int amount, int durMs, SpellDef sp, StatusTarget target,
                                 int beatAnim = 0, int beatMs = 0)
     {
@@ -2231,9 +2234,14 @@ public sealed partial class Session
         {
             // Occupy the category slot as well as applying the stat, so the next curse's checkIfCast can see
             // it. Neither a hold nor a blind — a curse only weakens, it doesn't stop the creature.
-            _world.ApplyMobStatus(mob, CatFamily(category), durMs, hold: false, blind: false,
-                                  fxAnim: beatAnim, fxSound: 0, fxEveryMs: beatMs, spellKey: sp.Key);
-            if (!string.IsNullOrEmpty(stat) && amount != 0) _world.ApplyMobBuff(mob, stat, amount, durMs, sp.Key);
+            string slot = CatFamily(category);
+            if (!_world.ApplyMobCurse(mob, slot, stat, amount, durMs, sp.Key, beatAnim, beatMs))
+            {
+                SendMiniText(BlockedStatusMsg(_world.MobStatusKey(mob, slot) == sp.Key));
+                LuaMarkNarrated();
+                Log.Info($"      -x {sp.Name}: mob {mob.Id} already carries a [{slot}]");
+                return;
+            }
             if (fx is not null) BroadcastFx(mob.Id, anim, snd);
             Log.Info($"      (lua) {sp.Name} -> curse [{category}] {stat}{amount:+0;-0} on mob {mob.Id} '{mob.Name}' {durMs}ms");
         }
@@ -4291,9 +4299,7 @@ public sealed partial class Session
                 if (mob.IsNpc) continue;
                 if (blocks.Any(c => _world.MobHasStatus(mob, CatFamily(c)) || (CatFamily(c) == "curses" && _world.MobHasStatus(mob, "minorcurses"))))
                     continue;
-                if (!_world.ApplyMobStatus(mob, CatFamily(category), creatureMs, hold: false, blind: false,
-                                           fxAnim: beatAnim, fxSound: 0, fxEveryMs: beatMs, spellKey: sp.Key)) continue;
-                if (!string.IsNullOrEmpty(stat) && amount != 0) _world.ApplyMobBuff(mob, stat, amount, creatureMs, sp.Key);
+                if (!_world.ApplyMobCurse(mob, CatFamily(category), stat, amount, creatureMs, sp.Key, beatAnim, beatMs)) continue;
                 BroadcastFx(mob.Id, anim, snd);
                 cursed++;
             }
@@ -5847,9 +5853,7 @@ public sealed partial class Session
         uint over;
         if (_aimedMob is { } mob)
         {
-            if (!_world.ApplyMobStatus(mob, CatFamily(category), creatureMs, hold: false, blind: false,
-                                       fxAnim: beatAnim, fxSound: 0, fxEveryMs: beatMs, spellKey: sp.Key)) return false;
-            if (!string.IsNullOrEmpty(stat) && amount != 0) _world.ApplyMobBuff(mob, stat, amount, creatureMs, sp.Key);
+            if (!_world.ApplyMobCurse(mob, CatFamily(category), stat, amount, creatureMs, sp.Key, beatAnim, beatMs)) return false;
             over = mob.Id;
         }
         else if (_pcSpellTarget is { } pc)

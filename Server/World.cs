@@ -1507,9 +1507,7 @@ public sealed partial class World
             {
                 if (MobHasStatus(mob, "curses") || MobHasStatus(mob, "minorcurses") || MobHasStatus(mob, "protections")) return;
                 int ms = CreatureTimerMs(TripwireFigure);
-                if (!ApplyMobStatus(mob, "curses", ms, hold: false, blind: false, fxAnim: TripwireBeatAnim, fxSound: 0,
-                                    fxEveryMs: CreatureBeatMs, spellKey: TripwireTrap)) return;
-                ApplyMobBuff(mob, "armor", TripwireArmor, ms, TripwireTrap);
+                if (!ApplyMobCurse(mob, "curses", "armor", TripwireArmor, ms, TripwireTrap, TripwireBeatAnim, CreatureBeatMs)) return;
                 _deferredFx.Add((mapId, mob.Id, mob.X, mob.Y, SpyTrapCastAnim, 0));
                 return;
             }
@@ -2222,6 +2220,34 @@ public sealed partial class World
             return true;
         }
     }
+
+    /// <summary>Lay a curse on a creature: its exclusivity slot with its repeating graphic
+    /// (<see cref="ApplyMobStatus"/>) and, only when the slot was granted, its armour (<see cref="ApplyMobBuff"/>), all
+    /// under <paramref name="spellKey"/> and in one section of <c>_lock</c>. False, with nothing written, when the slot is
+    /// taken. An empty <paramref name="stat"/> or a zero <paramref name="amount"/> is a curse that only fills its slot.
+    /// <para>One section because the two are one effect. In RTK a curse's cast sets the duration and adds the armour in one
+    /// script run on a single-threaded server, and its <c>uncast</c> takes that armour back
+    /// (<c>rtklua/Accepted/Spells/mage/vex.lua:40-45</c>, <c>:63-67</c>). As two calls (#444), a boss's shrug or Last Stand
+    /// (<see cref="EndCursesLocked"/>) could land between them: it freed the slot and found no armour to take back, and
+    /// the armour then ran its full time with no slot, under whatever curse came next.</para></summary>
+    internal bool ApplyMobCurse(Mob mob, string category, string stat, int amount, int durMs, string spellKey,
+                                int fxAnim = 0, int fxEveryMs = 0)
+    {
+        lock (_lock)
+        {
+            if (!ApplyMobStatus(mob, category, durMs, hold: false, blind: false, fxAnim: fxAnim, fxSound: 0,
+                                fxEveryMs: fxEveryMs, spellKey: spellKey)) return false;
+            CurseStepProbeForTest?.Invoke(mob);   // null outside the test host
+            ApplyMobBuff(mob, stat, amount, durMs, spellKey);
+            return true;
+        }
+    }
+
+    /// <summary>A test seam, null in every process that is not the test host: run in <see cref="ApplyMobCurse"/> between
+    /// the slot and the armour, the moment another thread's shrug or Last Stand must not be able to use. An instance
+    /// field, like <see cref="SweepProbeForTest"/>, so it reaches only the world a test installed it on. Its production
+    /// cost is one field read per curse laid on a creature.</summary>
+    internal Action<Mob>? CurseStepProbeForTest;
 
     /// <summary>A mythic boss throws off every curse on itself: its curse shrug (<see cref="MobAiTick"/>) and its Last
     /// Stand (<see cref="TryDamage"/>). Each curse in the "curses" or "minorcurses" slot ends as though its time had run

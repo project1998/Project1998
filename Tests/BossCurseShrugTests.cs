@@ -16,7 +16,7 @@ namespace Tests;
 /// freed: the armour and the graphic outlived the shrug until the curse's own time ran out.
 ///
 /// <para>The curses are put on as each curse verb puts them on: the slot, the armour entry and (for the subpath curses)
-/// the graphic under the spell's own key, through the same World calls (<c>Session.LuaApplyCurse</c> for the base curses,
+/// the graphic under the spell's own key, through the same World call (<c>Session.LuaApplyCurse</c> for the base curses,
 /// <c>LuaCurseAround</c> for Insult and Dishonor, <c>LuaCurseAimed</c> for Soften skin and Earths Spite); Soften skin is
 /// also cast for real, by a 0x0F frame. The shrug is driven by <c>MobAiTick.Step</c> with the boss's shrug timer cleared
 /// before each beat, until its 1-in-3 roll lands. Content-free maps 63900-63907.</para>
@@ -53,9 +53,7 @@ public sealed class BossCurseShrugTests
     /// base curses' whose script draws one; BaseCurseBeatTests casts those for real).</summary>
     private void Curse(Mob mob, string key, int armour, bool beat, string slot = "curses")
     {
-        Assert.True(_fx.World.ApplyMobStatus(mob, slot, CurseMs, hold: false, blind: false,
-                                             fxAnim: beat ? BeatAnim : 0, fxSound: 0, fxEveryMs: beat ? BeatMs : 0, spellKey: key));
-        _fx.World.ApplyMobBuff(mob, "armor", armour, CurseMs, key);
+        Assert.True(_fx.World.ApplyMobCurse(mob, slot, "armor", armour, CurseMs, key, beat ? BeatAnim : 0, beat ? BeatMs : 0));
     }
 
     /// <summary>Beat the boss until its shrug lands (the 1-in-3 roll, its 10 s timer cleared before each beat). Returns
