@@ -118,6 +118,8 @@ timer tick, which synchronises otherwise-independent threads (contended fraction
 
 * The **outbound channel** (`TcpOutbound`). `Send` is a non-blocking `TryWrite`; the socket write happens on
   the transport's own writer task. Nothing above ever blocks on a client.
+* `Session.SavePending()`, which the shutdown flush sorts its list with. It tries the session's monitor (row 2)
+  without waiting and enters nothing under it, so it needs no place in the order; a busy session just sorts later.
 * `Watchdog`'s `DiagState()`. A watchdog that can block on the wedged session it is diagnosing is not a
   watchdog, so it reads plain fields and takes nothing.
 * The scalar reads the tick makes under `World._lock` — `PlayerX`, `PlayerY`, `IsDead`, `IsMorphExpired` and

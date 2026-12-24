@@ -64,20 +64,25 @@ public sealed partial class World
         /// store that throws rather than returning false. The fence stays: "one player's failure must not
         /// cost every later player their interval" is worth keeping whatever the cause.</para>
         ///
-        /// <para>Returns whether the flush succeeded, because the two callers face different consequences and
-        /// must say different things. The periodic sweep genuinely does retry on its next interval. The
-        /// shutdown flush has no next interval: a throw there is the player's last state LOST, and reporting it
-        /// as "retried" — or, worse, counting it as saved — is the one thing an operator reading the final
-        /// lines of a log must not be told. <paramref name="lastChance"/> picks the wording.</para></summary>
+        /// <para>The return value is for the shutdown flush, which has no next interval: a save that throws there, or
+        /// that the database refuses, is the player's last state LOST, so it returns false and gets one line that
+        /// says so and names the character. The periodic sweep really does retry (a failed write leaves the
+        /// session dirty), so there false means only that the flush threw, and a failed write adds no line to the
+        /// store's own warning. <paramref name="lastChance"/> picks between the two.</para></summary>
         internal static bool FlushIsolated(Session s, string sweep, bool lastChance = false)
         {
-            // The shutdown flush also writes a clean session that has a spell wait running (Session.FlushAtShutdown).
-            try { if (lastChance) s.FlushAtShutdown(); else s.FlushNow(); return true; }
+            const string lost = "save LOST — process is exiting, there is no retry";
+            try
+            {
+                if (!lastChance) { s.FlushNow(); return true; }
+                if (s.FlushAtShutdown()) return true;
+                Log.Error($"{sweep}: flush of '{s.UserKey}' ({s.Remote}) failed at the database — {lost}");
+                return false;
+            }
             catch (Exception e)
             {
                 Log.Error($"{sweep}: flush of '{s.UserKey}' ({s.Remote}) threw — " +
-                          (lastChance ? "save LOST — process is exiting, there is no retry"
-                                      : "that player's save is retried next sweep, the others continue"), e);
+                          (lastChance ? lost : "that player's save is retried next sweep, the others continue"), e);
                 return false;
             }
         }
@@ -97,27 +102,36 @@ public sealed partial class World
             }
         }
 
-        /// <summary>Graceful-shutdown flush: force-save every connected player right now, ignoring the dirty
-        /// flag entirely is NOT needed here — FlushNow already no-ops a clean session cheaply. The one clean session it
-        /// does write is one with a spell wait running (<c>Session.FlushAtShutdown</c>), so the wait's saved time
-        /// left is the time left at the restart. Cannot help
-        /// against a hard crash/kill — that's what the periodic <see cref="Run"/> sweep + each session's own
-        /// on-thread flush bound instead.
+        /// <summary>Graceful-shutdown flush: write every player right now, dirty or not, waiting out any write of
+        /// theirs still in flight (<c>Session.FlushAtShutdown</c>, #439). That includes a player between two maps and
+        /// one logging out or just logged out (<see cref="OnlineRegistry.BeginShutdownWalk"/>). The price is one row
+        /// write per clean player. Cannot help against a hard crash/kill — that's what the periodic <see cref="Run"/>
+        /// sweep + each session's own on-thread flush bound instead.
         ///
-        /// <para>Returns (saved, failed) rather than the population count. It used to return
-        /// <c>players.Count</c> whatever happened, so the shutdown hook's "flushed N player(s)" was the number
-        /// of players CONNECTED, not the number persisted — a run that lost three characters' last hour logged
-        /// exactly what a clean one did. The caller reports both numbers (see TkListener.Shutdown).</para></summary>
+        /// <para>Sessions with something pending go first (<c>Session.SavePending</c>). On a contended database each
+        /// write can take seconds, and the time before the process is killed must not go to clean players while an
+        /// unsaved one waits. A session that is clean only because its write is in flight goes with the
+        /// rest.</para>
+        ///
+        /// <para>Returns (saved, failed), and the caller reports both (see TkListener.Shutdown). Saved: the row holds
+        /// the character as it stood at this flush, or later. A session a newer login replaced counts here, since
+        /// its kick wrote the row. Failed: the write was refused or the save threw. A session that has not
+        /// entered the world has nothing to save and is in neither count.</para></summary>
         internal (int saved, int failed) SaveAll()
         {
             Debug.Assert(!world.HoldsWorldLock, LockNote);
-            var players = world.Online.All();
             int saved = 0, failed = 0;
-            foreach (var s in players)
+            var players = world.Online.BeginShutdownWalk();
+            try
             {
-                if (FlushIsolated(s, "shutdown save", lastChance: true)) saved++;
-                else failed++;
+                foreach (var s in players.OrderByDescending(s => s.SavePending()))   // stable: else in list order
+                {
+                    if (!s.EnteredWorld) continue;
+                    if (FlushIsolated(s, "shutdown save", lastChance: true)) saved++;
+                    else failed++;
+                }
             }
+            finally { world.Online.EndShutdownWalk(); }
             return (saved, failed);
         }
     }

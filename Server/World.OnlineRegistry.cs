@@ -16,8 +16,8 @@ public sealed partial class World
     /// built by the constructor, called at exactly the moments the code was called when it lived in World.cs.
     ///
     /// <para><b>Lock discipline, unchanged by the move.</b> <see cref="Register"/>, <see cref="Unregister"/>,
-    /// <see cref="FindPlayer"/>, <see cref="ById"/>, <see cref="All"/> and <see cref="Count"/> take
-    /// <c>World._lock</c> themselves, exactly as they did on <c>World</c>. <see cref="ByIdLocked"/> takes none
+    /// <see cref="FindPlayer"/>, <see cref="ById"/>, <see cref="All"/>, <see cref="BeginShutdownWalk"/> and
+    /// <see cref="Count"/> take <c>World._lock</c> themselves, exactly as they did on <c>World</c>. <see cref="ByIdLocked"/> takes none
     /// and asserts <see cref="HoldsWorldLock"/>, which is the same <c>Monitor.IsEntered(_lock)</c> its old
     /// assert made — it is for callers already inside the lock. <see cref="All"/> is a SNAPSHOT taken under
     /// the lock and iterated outside it; the autosave sweep and the tick both depend on that, because a sweep
@@ -162,8 +162,12 @@ public sealed partial class World
         // death still writing under it, writes the row, and latches _replaced so nothing later can. Kept apart
         // from _online so the live-slot contract (Unregister's compare-and-remove, HoldsSlotForTest) is exactly
         // what it was. Pruned by the autosave sweep once an entry is one AutoSaveMs old (AllForSweep), so it
-        // holds at most one session per account for between one and two sweep intervals. Guarded by _lock.
+        // holds at most one session per account for between one and two sweep intervals (longer only while a
+        // shutdown walk runs, below). Guarded by _lock.
         private readonly Dictionary<string, (Session Session, long AtMs)> _departed = new();
+
+        // #439: set while the shutdown flush works through its list; the sweep prunes nothing meanwhile. Guarded by _lock.
+        private bool _shutdownWalk;
 
         /// <summary>Duplicate-login guard: atomically register <paramref name="s"/> as the online session for
         /// <paramref name="key"/> (CharacterStore.Key(username)), returning whatever session previously held
@@ -227,12 +231,13 @@ public sealed partial class World
 
         /// <summary><see cref="All"/> for the autosave sweep, which also prunes the departed table in the same
         /// acquisition of <c>_lock</c>: every entry stamped at or before <c>nowMs - Session.AutoSaveMs</c> is
-        /// dropped. A departed session is off its map, so it is never in the roster this returns.</summary>
+        /// dropped, except while a shutdown walk runs (<see cref="BeginShutdownWalk"/>). A departed session is off its
+        /// map, so it is never in the roster this returns.</summary>
         internal List<Session> AllForSweep(long nowMs)
         {
             lock (world._lock)
             {
-                if (_departed.Count > 0)
+                if (_departed.Count > 0 && !_shutdownWalk)
                 {
                     long cutoff = nowMs - Session.AutoSaveMs;
                     List<string>? stale = null;
@@ -242,6 +247,32 @@ public sealed partial class World
                 }
                 return world._maps.Values.SelectMany(m => m.Players).ToList();
             }
+        }
+
+        /// <summary>The shutdown flush's list (#439), each session once: everyone on a map, everyone holding an account
+        /// slot, and the departed. <see cref="All"/> alone misses a player whose move between two maps, or whose
+        /// logout, is under way: both are off every map before their state is on the row. A slot holder may not have
+        /// entered the world yet; the caller skips those.
+        ///
+        /// <para>Until <see cref="EndShutdownWalk"/> the sweep prunes nobody from the departed table. That keeps every
+        /// session on the list where the next login for its account finds it and fences it (the kick latches
+        /// <c>_replaced</c>), so the flush can never write an old session over a newer one, however long the walk
+        /// takes.</para></summary>
+        internal List<Session> BeginShutdownWalk()
+        {
+            lock (world._lock)
+            {
+                _shutdownWalk = true;
+                return world._maps.Values.SelectMany(m => m.Players)
+                                  .Union(_online.Values)
+                                  .Union(_departed.Values.Select(d => d.Session)).ToList();
+            }
+        }
+
+        /// <summary>The shutdown flush is through its list: the sweep may prune again.</summary>
+        internal void EndShutdownWalk()
+        {
+            lock (world._lock) _shutdownWalk = false;
         }
 
         /// <summary>Whether <paramref name="s"/> is parked in the departed table under <paramref name="key"/>.

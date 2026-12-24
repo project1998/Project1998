@@ -36,8 +36,8 @@ public sealed class TkListener
         StartWorld();
 
         // Graceful-shutdown flush hook (robust persistence, complements the per-session autosave in
-        // World.AutoSaveLoop/Session.FlushIfDue): on a clean stop, save every connected player's pending
-        // mutation before the process actually exits. This is the flush half of a graceful restart — it
+        // World.AutoSaveLoop/Session.FlushIfDue): on a clean stop, write every connected player's
+        // character before the process actually exits. This is the flush half of a graceful restart — it
         // CANNOT help against a hard crash/kill -9/power loss, which is exactly what the periodic autosave
         // sweep + each session's own on-thread flush already bound to ~AutoSaveMs instead.
         Console.CancelKeyPress += (_, e) =>
@@ -115,7 +115,8 @@ public sealed class TkListener
         var (saved, failed) = _world.AutoSave.SaveAll();
         // Warn, not Error, deliberately: this is a COUNT, not an exception, and Log.Error takes a real
         // exception on purpose (see Log). The losses themselves are already logged at Error, one line per
-        // character, each with the stack that caused it — this line only makes the tally impossible to miss.
+        // character (a throw with its stack; a write the database refused has its reason in the store's own
+        // warning just before) — this line only makes the tally impossible to miss.
         if (failed == 0) Log.Info($"   -> saved {saved} player(s)");
         else Log.Warn($"   -> saved {saved} player(s), LOST {failed} — their last state is GONE; see the flush errors above");
         // Logging is asynchronous now (see Log), so the lines above are still queued at this point and the

@@ -178,25 +178,36 @@ public sealed partial class Session
 
     /// <summary>The shutdown flush's write for one session (<c>World.AutoSaveLoop.SaveAll</c>, which
     /// <c>TkListener.Shutdown</c> runs for a scheduled or deploy restart's <c>Environment.Exit(0)</c>, SIGTERM and
-    /// Ctrl+C). It is <see cref="FlushNow"/>, except that a session with a spell wait still running is marked dirty
-    /// first, so it is written even when nothing else marked it. The process exits after this flush without running
-    /// any session's teardown, so without it a clean session's saved time left would be as old as its last write,
-    /// and the time it spent online since would come back as wait after the restart. Every other graceful end
-    /// already writes the row whatever the flag says: the teardown's final save (a logout, a dropped connection, a
-    /// GM kick or ban once the closed connection unwinds the read loop) and the duplicate-login kick.
-    /// <para>The flag is set under the state monitor and the monitor is released before the flush, which takes it
-    /// again for its capture: the same snapshot-under-the-monitor, write-outside-it split as every
-    /// <see cref="FlushNow"/>. A flush from another thread in between captures the wait itself.</para></summary>
-    internal void FlushAtShutdown()
+    /// Ctrl+C). Unconditional, because the process exits after it and a clean flag does not mean the row is
+    /// current: another thread's flush clears the flag at its capture, before its write lands, and puts it back
+    /// only after a failed write has left the gate (#439). This write takes a newer number than that one, so it
+    /// waits behind it at the write gate and goes out whether that one landed or failed. It also carries what a
+    /// clean session's last write could not: the time left on a running spell wait, as of now.</summary>
+    /// <returns>True when the row holds this character as of this call, or later. Also true with nothing written for
+    /// a session a newer login replaced (its kick wrote the row) and for one that never entered the world. False
+    /// when the database write failed; a capture that throws leaves as an exception.</returns>
+    internal bool FlushAtShutdown() => !_enteredWorld || CaptureAndWrite(dirtyGated: false);
+
+    /// <summary>Whether this session has a character to save. The shutdown flush counts nobody else.</summary>
+    internal bool EnteredWorld => _enteredWorld;
+
+    /// <summary>Whether the row is known to be behind: the character is dirty, or a spell wait is running, whose saved
+    /// time left is as old as the last write. The shutdown flush writes these sessions first. It only sorts, so it
+    /// never waits: a clean session whose monitor is busy reads false, and so does one that is clean because its
+    /// write is still in flight. Both are written, with the rest.</summary>
+    internal bool SavePending()
     {
-        if (!_enteredWorld) return;
-        using (EnterState())
+        if (_dirty) return true;
+        if (!Monitor.TryEnter(_state)) return false;   // nothing is entered under it, so no lock order to keep
+        try
         {
+            if (_waitsFrozenAt != 0) return false;     // logged out: its waits no longer run
             long now = Environment.TickCount64;
             foreach (long until in _aether.Values)
-                if (until > now) { MarkDirty(); break; }
+                if (until > now) return true;
+            return false;
         }
-        FlushNow();
+        finally { Monitor.Exit(_state); }
     }
 
     /// <summary>An unconditional character write — the spellbook and legend edits that persist whether or

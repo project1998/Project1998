@@ -189,10 +189,13 @@ public sealed partial class Session : QuestState.ISessionStore
 
     /// <summary>
     /// Force-save now if dirty, ignoring the AutoSaveMs throttle. Used by SaveChar's immediate high-value
-    /// saves, World's periodic sweep (idle players), the graceful-shutdown flush (World.AutoSave.SaveAll), a
-    /// GM kick or ban, and the disconnect teardown — several different threads, which is the whole reason this
-    /// is shaped the way it is. (KickForReplacement writes through <see cref="CaptureAndWrite"/> directly and
+    /// saves, World's periodic sweep (idle players), a GM kick or ban, and the disconnect teardown — several
+    /// different threads, which is the whole reason this is shaped the way it is. (KickForReplacement and the
+    /// shutdown flush, <see cref="FlushAtShutdown"/>, write through <see cref="CaptureAndWrite"/> directly and
     /// unconditionally; see there.) A session a newer login replaced writes nothing through here (#168).
+    ///
+    /// <para>Returning does not mean the row is written: a clean session returns at once, even while another
+    /// thread's write of it is still in flight, and a write that failed is only marked for retry.</para>
     ///
     /// <para><b>Snapshot under the monitor, write outside it (#29).</b> The capture — dirty check,
     /// CaptureTimedEffects, JSON serialize — happens inside <c>WithState</c>, so the bytes leaving here are a
@@ -221,12 +224,13 @@ public sealed partial class Session : QuestState.ISessionStore
         if (_enteredWorld) CaptureAndWrite(dirtyGated: true);
     }
 
-    /// <summary>The capture-then-write itself, shared by <see cref="FlushNow"/> (dirty-gated) and
-    /// <c>StoreSave</c> (unconditional — the spellbook/legend edits that write whether or not the dirty flag
-    /// happens to be set). One implementation, so there is exactly one place that decides what "a consistent
-    /// character row" means and exactly one sequence deciding which row wins.</summary>
+    /// <summary>The capture-then-write itself, shared by <see cref="FlushNow"/> (dirty-gated) and the
+    /// unconditional writers: <c>StoreSave</c> (the spellbook/legend edits that write whether or not the dirty flag
+    /// happens to be set), the duplicate-login kick and the shutdown flush. One implementation, so there is exactly
+    /// one place that decides what "a consistent character row" means and exactly one sequence deciding which row
+    /// wins.</summary>
     /// <param name="dirtyGated">The throttled/dirty-flag path (<see cref="FlushNow"/>): skip when nothing is
-    /// pending. False is <c>StoreSave</c>'s unconditional write: it writes whether or not the flag is set.
+    /// pending. False is the unconditional write: it writes whether or not the flag is set.
     /// That skip is the ONLY difference between the two. Both clear the flag before the capture and both
     /// reset the AutoSaveMs throttle on success (#88): the unconditional write ships the whole character
     /// too, so leaving the flag up only bought an identical second write on the next FlushIfDue or sweep,

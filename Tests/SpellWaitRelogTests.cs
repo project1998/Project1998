@@ -270,8 +270,8 @@ public sealed class SpellWaitRelogTests
     }
 
     /// <summary>
-    /// <b>A wait marks the character dirty, so the dirty-gated writes carry it.</b> The autosave (<c>FlushIfDue</c>)
-    /// and the shutdown flush (<c>World.SaveAll</c> through <c>FlushNow</c>) write only a dirty character. A clean
+    /// <b>A wait marks the character dirty, so the dirty-gated writes carry it.</b> The autosave (<c>FlushIfDue</c>
+    /// and the sweep, both through <c>FlushNow</c>) writes only a dirty character. A clean
     /// character arms a wait and nothing else; the next <c>FlushNow</c> writes the row, with the wait in it.
     /// <para>Red with the <c>MarkDirty</c> taken out of <c>Session.SetCooldown</c>: the flush writes nothing and the row
     /// has no wait. Red without the change for the same reason.</para>
@@ -305,7 +305,7 @@ public sealed class SpellWaitRelogTests
     /// an ordinary dirty-gated flush, which leaves the session clean; the player then stays online with nothing marking
     /// them dirty; the shutdown flush runs. The row's time left is now shorter than the first write's by at least the
     /// measured time online, and the session built from it after the restart waits no longer than that.
-    /// <para>Red without <c>Session.FlushAtShutdown</c> (the shutdown flush calling the plain dirty-gated
+    /// <para>Red with the shutdown flush made dirty-gated (<c>Session.FlushAtShutdown</c> calling the plain
     /// <c>FlushNow</c>): the clean session is skipped, the row keeps the first write's time left, and the time spent
     /// online comes back as wait after the restart.</para>
     /// </summary>
@@ -348,12 +348,11 @@ public sealed class SpellWaitRelogTests
     /// <b>The shutdown flush reads the waits inside the session's monitor</b> (#430 review, F2; the reviewer's R1
     /// shape). One thread arms new 1 ms waits under the session's monitor, as a cast does, while another runs the
     /// shutdown flush's own entry (<c>World.AutoSaveLoop.FlushIsolated</c> with <c>lastChance</c>) on the same session
-    /// over and over. Every flush must succeed. <c>Session.FlushAtShutdown</c> walks <c>_aether</c> looking for a
-    /// running wait; outside the monitor that walk meets a key added under it and throws, which the flush reports as a
-    /// lost save.
+    /// over and over. Every flush must succeed. The flush's capture (<c>CaptureTimedEffects</c>) walks <c>_aether</c>;
+    /// outside the monitor that walk meets a key added under it and throws, which the flush reports as a lost save.
     /// <para>The race runs for at least 2 s and at least 200 flushes (at most 20 s), so a loaded machine runs it longer
     /// rather than thinner. Red in Debug and Release with the <c>EnterState</c> taken out of
-    /// <c>FlushAtShutdown</c>.</para>
+    /// <c>CaptureAndWrite</c>.</para>
     /// </summary>
     [Fact]
     public void TheShutdownFlushReadsTheWaitsInsideTheMonitor()
