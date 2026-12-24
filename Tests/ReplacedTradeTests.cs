@@ -108,15 +108,15 @@ public class ReplacedTradeTests
             o.Receive(ExchangeRequest(ExcGold, p.PlayerId, Be32(300)));
             p.Receive(ExchangeRequest(ExcGold, o.PlayerId, Be32(500)));
             o.Receive(ExchangeRequest(ExcConfirm, p.PlayerId));
-            var trade = TradeField.GetValue(p);
-            Assert.NotNull(trade);
+            var trade = Assert.IsType<Trade>(TradeField.GetValue(p));
+            trade.OfferOf(p).Confirmed = true;                            // P's confirm, latched (#459: asked in there)
 
             o.KickForReplacement();
             string oRow = RowJson(oName);
             var pRowBefore = _fx.Store.Load(pName).Status;
 
             pOut.Clear();
-            p.WithState(() => FinalizeTrade.Invoke(null, new[] { trade }));   // on P's thread, as its confirm runs
+            p.WithState(() => FinalizeTrade.Invoke(null, new object[] { trade }));   // on P's thread, as its confirm runs
 
             Assert.Equal(300u, oChar.Coins);
             Assert.Equal(500u, pChar.Coins);

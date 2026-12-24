@@ -296,9 +296,10 @@ public sealed class TradeViewLeashTests
         try
         {
             OpenWithStake(a, b);
-            var trade = TradeField.GetValue(a.S);
+            var trade = Assert.IsType<Trade>(TradeField.GetValue(a.S));
+            trade.OfferA.Confirmed = trade.OfferB.Confirmed = true;   // as a finalize finds them (#459)
             Put(b, 60, 50);
-            a.S.WithState(() => FinalizeTrade.Invoke(null, new[] { trade }));
+            a.S.WithState(() => FinalizeTrade.Invoke(null, new object[] { trade }));
             AssertCancelledOnceAndNothingMoved(a, b);
         }
         finally { Leave(FinalizeMap, a, b); }

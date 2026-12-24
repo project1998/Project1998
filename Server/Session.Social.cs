@@ -231,7 +231,7 @@ public sealed partial class Session
     //
     // Rules ported from RTK: FLAG_EXCHANGE gate on the target, same map, not already trading, not dead; any
     // offer change un-confirms both sides (RTK gets that free from escrow — see Session.Exchange.cs); finalize
-    // re-validates each item is still actually held (TransferItems) since nothing is escrowed at offer time.
+    // completes in full or cancels (HoldsOffer, InFullOrder), since nothing is escrowed at offer time.
     //
     // NOT ported, because RTK has none: the distance rule (#170). RTK's exchange asks for the same map at the start
     // (clif.c:14665-14667) and never looks again; clif_parsewalk (:4942-5220) does not mention it. Here an exchange
@@ -313,6 +313,9 @@ public sealed partial class Session
     /// same target, which is the interleaving the unlocked code lost. Null outside the test host.</summary>
     internal static Action<Session>? TradeOpenProbeForTest;
 
+    /// <summary>A changed offer clears both confirms. Runs under the OFFERER's monitor only, and writes the
+    /// partner's flag too: safe because a flag is set and read only under both monitors (<see cref="ConfirmExchange"/>,
+    /// <see cref="FinalizeTradeLocked"/>), so neither can run beside this (#459).</summary>
     private static void UnconfirmBoth(Trade trade) { trade.OfferA.Confirmed = false; trade.OfferB.Confirmed = false; }
 
     private static void FinalizeTrade(Trade trade)
@@ -328,72 +331,161 @@ public sealed partial class Session
 
     private static void FinalizeTradeLocked(Trade trade, Session a, Session b)
     {
-        // Re-read under BOTH monitors (#57). The confirm that got us here checked `trade.Ended` on the way in
-        // holding only its own side's monitor, and then blocked on the pair — so a teardown running on the
-        // other side's thread (a warp, a death, a cancel, a disconnect) could have finished in that window
-        // and this would still move the goods. The check has to be inside the pair to mean anything.
+        // Read under BOTH monitors (#57): a teardown on the other side's thread (a warp, a death, a cancel, a
+        // disconnect) must not finish between this question and the goods. The confirm asks everything below in
+        // the same pair before it calls (#459); the goods do not rest on every caller having done so.
         if (trade.Ended) return;
 
         // #168: nor with a side a newer login has REPLACED. That session's row was just written by the kick and
         // the new login has loaded it (or is about to), so a finalize here moves goods the new login still holds
         // in memory: an item O gave would exist twice once the new login saves, one O received would be erased.
         // Refused before anything moves. This is the check that counts: the kick latches under the replaced
-        // side's monitor, which this pair holds, so the flag cannot change between here and FlushPair. The
-        // confirm gate asks the same question earlier for the early answer. Both sides get the line every
-        // other cancelled exchange gets; the replaced side's send is dropped on its closed connection.
+        // side's monitor, which this pair holds, so the flag cannot change between here and FlushPair. Both sides
+        // get the line every other cancelled exchange gets; the replaced side's send is dropped on its closed
+        // connection.
         if (a.IsReplaced || b.IsReplaced) { EndTrade(trade, "Exchange cancelled."); return; }
 
-        // #170: and the view, for the same reason. The confirm's own test let go of the other side's monitor before
-        // this pair was taken, and their step can land in between.
+        // #170: and the view, for the same reason.
         if (!InEachOthersView(a, b, HidePad)) { EndTrade(trade, "Exchange cancelled."); return; }
 
-        uint goldA = Math.Min(trade.OfferA.Gold, a._char.Coins);
-        uint goldB = Math.Min(trade.OfferB.Gold, b._char.Coins);
+        // #459: and only on offers both sides still confirm. A changed offer clears both flags under the offerer's
+        // monitor, which this pair holds. Nothing moves and the exchange stays open, as after any changed offer.
+        if (!trade.OfferA.Confirmed || !trade.OfferB.Confirmed) return;
+
+        // #459: all of both offers, or nothing. Offers are not escrowed, so a side may have spent what it offered, or
+        // have no room for what it was promised. Asked before the first move, so there is never anything to undo.
+        // (RTK holds the goods from the offer on, refuses an item the other side has no room for as it is offered,
+        // clif_exchange_additem, clif.c:14912, and cancels a confirm the gold is short for, clif.c:14738.)
+        uint goldA = trade.OfferA.Gold, goldB = trade.OfferB.Gold;
+        if (!HoldsOffer(a, trade.OfferA) || !HoldsOffer(b, trade.OfferB)
+            || !PurseHolds(a, goldA, goldB) || !PurseHolds(b, goldB, goldA)
+            || InFullOrder(trade, a, b) is not { } aFirst)
+        { EndTrade(trade, "Exchange cancelled."); return; }
+
         a._char.Coins = a._char.Coins - goldA + goldB;
         b._char.Coins = b._char.Coins - goldB + goldA;
 
-        TransferItems(trade.OfferA.Items, a, b);
+        if (aFirst) TransferItems(trade.OfferA.Items, a, b);
         TransferItems(trade.OfferB.Items, b, a);
+        if (!aFirst) TransferItems(trade.OfferA.Items, a, b);
 
         a.SendStats(); b.SendStats();
 
         // ONE transaction for both sides. Two separate saves can commit half an exchange — and whichever
         // half lands, the result is either a duplicated stack or a destroyed one. The in-memory transfer
-        // above is careful enough that it can only ever under-deliver; this is what stops the PERSISTENCE
-        // layer from undoing that care. A failed write leaves both sides dirty for the next flush to retry.
+        // above moves all of it or nothing; this is what stops the PERSISTENCE layer from undoing that
+        // care. A failed write leaves both sides dirty for the next flush to retry.
         if (!FlushPair(a, b))
             Log.Warn($"trade save FAILED for '{a._char.Name}' <-> '{b._char.Name}' — both left dirty for retry");
 
         EndTrade(trade, TradeDoneText, done: true);
     }
 
-    /// <summary>Moves each offered stack from <paramref name="from"/> to <paramref name="to"/>, re-checking
-    /// live inventory (items aren't escrowed at offer time here — see Trade.cs) so a stale offer, where the
-    /// sender dropped/sold/used the item mid-negotiation, can only under-deliver, never duplicate or destroy
-    /// anything.</summary>
+    /// <summary>Whether <paramref name="s"/> still holds all the gold and every stack it offered. Asked of both sides
+    /// before either bag gains anything, or what a side is given could stand in for what it no longer has.</summary>
+    private static bool HoldsOffer(Session s, TradeOffer offer) =>
+        offer.Gold <= s._char.Coins
+        && offer.Items.All(snap => OfferedStack(s._char.Inventory, snap) is { } have && have.Amount >= snap.Amount);
+
+    /// <summary>Whether the purse can hold what it is given. Coins are a <c>uint</c>: past the top the sum would wrap and
+    /// destroy the purse. Only asked once the side is known to hold what it <paramref name="gives"/>.</summary>
+    private static bool PurseHolds(Session s, uint gives, uint gets) =>
+        (ulong)s._char.Coins - gives + gets <= uint.MaxValue;
+
+    /// <summary>Whether both bags have room for every offered item, and in which order they move: true for
+    /// A's goods first, false for B's first, null when neither order moves everything. A's first is the ordinary
+    /// order. B's first is tried when that falls short, because a side's own goods leaving can be what
+    /// makes room for the other's: a full bag can swap with one that has a free slot, whichever of the two opened the
+    /// exchange. Two full bags cannot swap, as in RTK, where the first item offered to a full bag is refused.
+    /// <para>Both orders are played out on copies of the two bags. Nothing is sent, moved or marked.</para></summary>
+    private static bool? InFullOrder(Trade trade, Session a, Session b)
+    {
+        if (Fits(trade.OfferA, a, trade.OfferB, b)) return true;
+        if (Fits(trade.OfferB, b, trade.OfferA, a)) return false;
+        return null;
+
+        static bool Fits(TradeOffer firstOffer, Session first, TradeOffer secondOffer, Session second)
+        {
+            var firstBag = CopyOf(first);
+            var secondBag = CopyOf(second);
+            return MovesInFull(firstOffer.Items, firstBag, secondBag, second._char.MaxInv)
+                && MovesInFull(secondOffer.Items, secondBag, firstBag, first._char.MaxInv);
+        }
+
+        static List<InvItem> CopyOf(Session s) => s._char.Inventory
+            .Select(i => new InvItem(i.Slot, i.ItemId, i.Amount, i.Dura) { CustomName = i.CustomName, Owner = i.Owner })
+            .ToList();
+    }
+
+    /// <summary><see cref="TransferItems"/> on two plain bags, for offers known to be held: false as soon as a stack
+    /// does not fit in full. The placing is <see cref="GivePlaced"/>'s own rule (the carry cap over the whole bag,
+    /// then part-full stacks, then free slots), and has to stay so: ExchangeInFullTests plays random bags
+    /// through both.</summary>
+    private static bool MovesInFull(List<InvItem> offered, List<InvItem> from, List<InvItem> to, int toSlots)
+    {
+        foreach (var snap in offered)
+        {
+            if (OfferedStack(from, snap) is not { } have || Content.ItemById(snap.ItemId) is not { } def) return false;
+
+            var same = to.Where(i => i.ItemId == snap.ItemId && i.CustomName == snap.CustomName).ToList();
+            if (def.Stackable && def.CarryCap > 0 && same.Sum(i => (long)i.Amount) + snap.Amount > def.CarryCap) return false;
+
+            int left = snap.Amount;
+            if (def.Stackable)
+                foreach (var stack in same.Where(i => i.Amount < def.StackCap))
+                {
+                    int put = Math.Min(def.StackCap - stack.Amount, left);
+                    stack.Amount += put;
+                    left -= put;
+                }
+            while (left > 0)
+            {
+                int slot = 0;
+                while (to.Any(i => i.Slot == slot)) slot++;
+                if (slot >= toSlots) return false;
+                int put = Math.Min(def.StackCap, left);
+                to.Add(new InvItem((byte)slot, snap.ItemId, put, snap.Dura) { CustomName = snap.CustomName, Owner = snap.Owner });
+                left -= put;
+            }
+
+            have.Amount -= snap.Amount;
+            if (have.Amount <= 0) from.Remove(have);
+        }
+        return true;
+    }
+
+    /// <summary>The stack an offer was made from: the SLOT that was offered (the window keys its rows by slot too), still
+    /// holding the same item. A slot emptied and refilled with something else, a used charge or a new owner is not
+    /// it.</summary>
+    private static InvItem? OfferedStack(List<InvItem> bag, InvItem snap) =>
+        bag.FirstOrDefault(i => i.Slot == snap.Slot && i.ItemId == snap.ItemId && i.Dura == snap.Dura
+                             && i.CustomName == snap.CustomName && i.Owner == snap.Owner);
+
+    /// <summary>Moves each offered stack from <paramref name="from"/> to <paramref name="to"/>. The finalizer has just
+    /// established, under the same two monitors, that all of it is held and fits (<see cref="HoldsOffer"/>,
+    /// <see cref="InFullOrder"/>), so this moves everything. One thing can still come between:
+    /// the item table is not under those monitors, and an <c>@reload</c> on another thread can lower a cap or drop a row from it. So the giver is still debited by what
+    /// the receiver took and never by more, and a move that fell short is logged.</summary>
     private static void TransferItems(List<InvItem> offered, Session from, Session to)
     {
         foreach (var snap in offered)
         {
-            // Match the SLOT that was actually offered (the exchange window keys its rows by slot too), and
-            // re-check the identity in case the slot was emptied and refilled with something else mid-trade.
-            var have = from._char.Inventory.FirstOrDefault(i => i.Slot == snap.Slot && i.ItemId == snap.ItemId
-                                                             && i.Dura == snap.Dura && i.CustomName == snap.CustomName);
-            if (have is null) continue;
-            int amount = Math.Min(have.Amount, snap.Amount);
-            if (amount <= 0) continue;
+            var have = OfferedStack(from._char.Inventory, snap);
             var def = Content.ItemById(snap.ItemId);
-            if (def is null) continue;
             // RECEIVER FIRST, and debit only what they actually took. The old order deducted from the sender
             // and then ignored the result, so trading into a full pack — or, since carry caps landed, into
             // someone already holding their limit — DESTROYED the goods outright.
-            int placed = to.GivePlaced(def, amount, snap.Dura, snap.CustomName, owner: snap.Owner);
-            if (placed <= 0) continue;                  // wouldn't fit; it stays with its owner
+            int placed = have is null || def is null
+                ? 0 : to.GivePlaced(def, snap.Amount, snap.Dura, snap.CustomName, owner: snap.Owner);
+            if (placed < snap.Amount)
+                Log.Warn($"exchange fell short after its check: '{to._char.Name}' got {placed} of {snap.Amount} of item " +
+                         $"{snap.ItemId} from '{from._char.Name}'");
+            if (have is null || placed <= 0) continue;  // it stays with its owner
             have.Amount -= placed;
             // "You gave <item>." — a trade hand-over is exactly what that client line is for (Sold is the
             // vendor's). See the DelReason enum and the table in Content.EquipDelReason.
             if (have.Amount <= 0) { from._char.Inventory.Remove(have); from.SendDelItem(have.Slot, DelReason.Gave); }
-            else from.SendAddItem(have);                // partial take: redraw the shrunken stack
+            else from.SendAddItem(have);                // part of a stack: redraw what is left
         }
     }
 

@@ -62,10 +62,14 @@ namespace Server;
 /// <para><b>Two deliberate deviations from RTK,</b> both carried over from the dialog implementation and both
 /// about not losing items: (1) <b>no escrow</b> — RTK <c>pc_delitem</c>s an offered item out of your bag at
 /// offer time and <c>clif_exchange_close</c> puts it back, so an RTK crash mid-trade eats the goods. Here an
-/// offer is only a promise; <c>TransferItems</c> re-checks the sender still holds it at finalize and can only
-/// ever under-deliver. (2) <b>any offer change un-confirms both sides</b>, which RTK gets for free from escrow
-/// (an escrowed offer can only grow). There is no "un-confirm" packet, so the client keeps showing its latched
-/// indicator; that is cosmetic — completion only ever happens on the <c>05 extra=0</c> we choose to send.</para>
+/// offer is only a promise. The finalizer asks, before anything moves, whether both sides still hold everything they
+/// offered and have room for everything they get; if not, it cancels and nothing moves (<c>HoldsOffer</c>,
+/// <c>InFullOrder</c>). (2) <b>any offer change un-confirms both sides</b>, which RTK gets for free from escrow
+/// (an escrowed offer can only grow). There is no "un-confirm" packet, and the client's own latch is not only an
+/// indicator: a window whose player has pressed OK keeps OK, the item button and the gold box disabled until it closes
+/// (4.95 <c>0x421460</c>, 5.33 <c>0x42bb40</c>; the OK press sets the flag at <c>0x42143e</c> / <c>0x42bb21</c>). So
+/// after a change that follows their confirm, that player can only press Cancel, which stays enabled in every
+/// state. Completion only ever happens on the <c>05 extra=0</c> we choose to send.</para>
 /// </summary>
 public partial class Session
 {
@@ -159,6 +163,7 @@ public partial class Session
         byte rowKey = WireSlot(it);
         SendExchangeRow(mine: true, rowKey, def, it, amount);
         trade.Other(this).SendExchangeRow(mine: false, rowKey, def, it, amount);
+        trade.NoteOfferChanged();                  // last: see Trade.OfferChanges
     }
 
     /// <summary>RTK <c>clif_parse_exchange</c> case 3: an over-budget amount is refused by re-echoing what is
@@ -167,54 +172,84 @@ public partial class Session
     private void OfferGold(Trade trade, uint gold)
     {
         var mine = trade.OfferOf(this);
-        if (gold <= _char.Coins) { mine.Gold = gold; UnconfirmBoth(trade); }
+        bool staged = gold <= _char.Coins;
+        if (staged) { mine.Gold = gold; UnconfirmBoth(trade); }
 
         SendExchangeGold(mine: true, mine.Gold);
         trade.Other(this).SendExchangeGold(mine: false, mine.Gold);
+        if (staged) trade.NoteOfferChanged();      // last: see Trade.OfferChanges
     }
 
     /// <summary>RTK <c>clif_exchange_sendok</c>: the SECOND confirm finalizes. The <c>extra</c> byte drives the
     /// client's two-flag latch, so the first confirm is broadcast as 1 and the finalizing one as 0 — see the
-    /// class doc.</summary>
+    /// class doc.
+    ///
+    /// <para><b>A confirm counts only for the offers as they stood when it was taken up (#459).</b> An offer handler
+    /// runs under the offerer's monitor alone, so the partner's can be changing the terms while this runs. The gate,
+    /// the latch, the question "has the other side confirmed too?" and the transfer are therefore one critical section
+    /// under BOTH monitors: no offer is half-staged while it runs, and none can land between the question and the
+    /// goods. What the pair cannot see is a change that landed while we waited for it, which
+    /// <see cref="Trade.OfferChanges"/> answers: if it moved since we were called, this confirm is for offers that no
+    /// longer stand. It is not latched, nothing moves and the exchange stays open, exactly as if the change had
+    /// arrived just after an ordinary confirm; both windows get that confirm's packets too.</para></summary>
     private void ConfirmExchange(Trade trade)
     {
         var mine  = trade.OfferOf(this);
         var other = trade.Other(this);
 
-        // #170: the walk's own test, asked again for a tile that changed without an accepted step (a refused step's
-        // snap-back takes the client's tile). FIRST, because the pair it takes can drop our monitor: the trade may
-        // have ended in that gap, and the gate below then reads everything after it, with nothing giving the monitor
-        // up between the gate and the latch it guards.
-        EndTradeIfOutOfView(trade);
-        if (trade.Ended) return;
+        int termsSeen = trade.OfferChanges;
+        ExchangeConfirmProbeForTest?.Invoke(this);   // null except under test; see the field
 
-        // #57: re-ask TryStartTrade's gate. It used to be asked exactly once, when the window opened, and
-        // nothing looked again — so a party who had warped away or been killed could still finalize. The
-        // teardowns in Die() and Session.EnterMap close the window at the moment either of those happens;
-        // this is the check that agrees with them, and it covers the orders they cannot: a confirm already on
-        // our read loop when the victim's Hp reaches 0 (that write and Die()'s teardown are two steps under
-        // the victim's monitor, and this runs under ours), and any future path that relocates a player
-        // without going through Session.EnterMap.
-        //
-        // Refused on BOTH confirms, not only the finalizing one: a latch a dead trade is allowed to set is a
-        // second state to reason about for no gain, and the window has to close either way. Same line the
-        // cancel and disconnect teardowns use — RTK has no separate walk-away text to port.
-        //
-        // #168: a side a newer login has replaced is refused here too, for the early answer. The re-check inside
-        // the pair (FinalizeTradeLocked) is the one that holds, since the kick can land after this read.
-        if (IsDead || other.IsDead || other.CharMap != CharMap || IsReplaced || other.IsReplaced)
+        bool open = false, stale = false;
+        WithStatePair(this, other, () =>
         {
-            EndTrade(trade, "Exchange cancelled.");
-            return;
-        }
+            // #170: the walk's own test, asked again for a tile that changed without an accepted step (a refused
+            // step's snap-back takes the client's tile). The pair can drop our monitor on the way in, so whether the
+            // trade has ended is read after it.
+            EndTradeIfOutOfView(trade);
+            if (trade.Ended) return;
 
-        mine.Confirmed = true;
+            // #57: re-ask TryStartTrade's gate. It used to be asked exactly once, when the window opened, and
+            // nothing looked again — so a party who had warped away or been killed could still finalize. The
+            // teardowns in Die() and Session.EnterMap close the window at the moment either of those happens;
+            // this is the check that agrees with them, and it covers the orders they cannot: a confirm that gets
+            // in between the victim's Hp reaching 0 and Die()'s teardown (that write and the teardown are two
+            // steps), and any future path that relocates a player without going through Session.EnterMap.
+            //
+            // Refused on BOTH confirms, not only the finalizing one: a latch a dead trade is allowed to set is a
+            // second state to reason about for no gain, and the window has to close either way. Same line the
+            // cancel and disconnect teardowns use — RTK has no separate walk-away text to port.
+            //
+            // #168: a side a newer login has replaced is refused here too; FinalizeTradeLocked asks again.
+            if (IsDead || other.IsDead || other.CharMap != CharMap || IsReplaced || other.IsReplaced)
+            {
+                EndTrade(trade, "Exchange cancelled.");
+                return;
+            }
 
-        if (trade.OfferOf(other).Confirmed) { FinalizeTrade(trade); return; }
+            open = true;
+            stale = trade.OfferChanges != termsSeen;
+            if (stale) return;
+
+            mine.Confirmed = true;
+            if (!trade.OfferOf(other).Confirmed) return;
+            open = false;
+            FinalizeTrade(trade);
+        });
+        if (!open) return;
+
+        if (stale)
+            Log.Info($"exchange '{_char.Name}' <-> '{other._char.Name}': an offer changed while '{_char.Name}' was " +
+                     "confirming — the confirm does not count, the exchange stays open");
 
         SendExchangeFinish(1, TradeDoneText);
         other.SendExchangeFinish(1, TradeDoneText);
     }
+
+    /// <summary>Test seam (#459): called with the confirming side once it has read the state of the offers and before
+    /// it takes the pair — only its own monitor is held, so a fact can run the partner's real offer handler to its
+    /// end here, on another thread. Null outside the test host.</summary>
+    internal static Action<Session>? ExchangeConfirmProbeForTest;
 
     internal const string TradeDoneText = "You exchanged, and gave away ownership of the items.";
 
